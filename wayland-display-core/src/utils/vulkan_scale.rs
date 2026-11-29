@@ -77,17 +77,12 @@ unsafe fn check_sampleable(
     Ok(())
 }
 
-/// The source Y/UV views for one input `VkImage` set, cached because the producer
-/// recycles a small ring of images and re-creating two views per frame is pure waste.
+/// The source Y/UV views over one frame's input images. Made per frame and destroyed at
+/// the next: a cache keyed by `VkImage` hands back a view of a freed image once the
+/// producer reallocates at a new size and the driver reuses the handle (NVIDIA Xid 109).
 struct SrcViews {
-    key: [vk::Image; 2],
     y: vk::ImageView,
     uv: vk::ImageView,
-    /// The layout the input arrives in (and is restored to), read from the
-    /// `GstVulkanImageMemory` rather than assumed.
-    layout: vk::ImageLayout,
-    /// Multiplanar (one memory, per-plane aspects) vs one image per plane.
-    multiplanar: bool,
 }
 
 /// One output ring slot: the encode-src buffer handed downstream plus the private
@@ -342,6 +337,11 @@ impl VulkanScaler {
     }
 
     unsafe fn scale_inner(&mut self, input: &gst::Buffer) -> Result<gst::Buffer, Err> {
+        // The previous frame's work is complete (its fence was waited), so its views can go.
+        for v in self.src_views.drain(..) {
+            self.device.destroy_image_view(v.y, None);
+            self.device.destroy_image_view(v.uv, None);
+        }
         let src = self.src_for(input)?;
         let (src_y, src_uv, src_layout, src_multiplanar, src_images) = src;
 
@@ -659,9 +659,6 @@ impl VulkanScaler {
             )
         };
         let key = [img0, img1];
-        if let Some(v) = self.src_views.iter().find(|v| v.key == key) {
-            return Ok((v.y, v.uv, v.layout, v.multiplanar, key));
-        }
 
         let (y, uv) = if multiplanar {
             // One multiplanar image: per-plane views, which the image must have been
@@ -705,28 +702,37 @@ impl VulkanScaler {
                 )?,
             )
         };
-        // Bounded: the producer recycles a handful of images, and a stale entry would
-        // otherwise pin a view to a destroyed image across a source rebuild.
-        if self.src_views.len() >= 8 {
-            let old = self.src_views.remove(0);
-            self.device.destroy_image_view(old.y, None);
-            self.device.destroy_image_view(old.uv, None);
-        }
-        self.src_views.push(SrcViews {
-            key,
-            y,
-            uv,
-            layout,
-            multiplanar,
-        });
+        self.src_views.push(SrcViews { y, uv });
         Ok((y, uv, layout, multiplanar, key))
+    }
+}
+
+/// The luma size of a `memory:VulkanImage` frame, read off its first image. None when the
+/// buffer does not carry one.
+pub fn frame_size(buf: &gst::BufferRef) -> Option<(u32, u32)> {
+    if buf.n_memory() == 0 {
+        return None;
+    }
+    let mem = buf.peek_memory(0).as_ptr() as *mut gst::ffi::GstMemory;
+    unsafe {
+        if gstreamer_vulkan_sys::gst_is_vulkan_image_memory(mem) == 0 {
+            return None;
+        }
+        let img = mem as *mut gstreamer_vulkan_sys::GstVulkanImageMemory;
+        Some((
+            gstreamer_vulkan_sys::gst_vulkan_image_memory_get_width(img),
+            gstreamer_vulkan_sys::gst_vulkan_image_memory_get_height(img),
+        ))
     }
 }
 
 impl Drop for VulkanScaler {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
+            // No device_wait_idle: it needs every queue of the shared device externally
+            // synchronised, and the encoders submit on theirs at any moment (NVIDIA raised
+            // Xid 13 when a set_caps drop raced one). Nothing of ours is in flight: `scale`
+            // waits and resets its fence before it returns.
             for v in self.src_views.drain(..) {
                 self.device.destroy_image_view(v.y, None);
                 self.device.destroy_image_view(v.uv, None);

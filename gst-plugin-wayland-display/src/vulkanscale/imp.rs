@@ -3,9 +3,12 @@
 //! The element exists so a Vulkan encode path can carry a **mutable capsfilter** the way
 //! the CUDA (`cudaconvertscale`), VA (`vapostproc`) and software (`videoscale`) paths
 //! already do, which makes a live resolution change possible on that path.
-//! At the launch size in == out and `GstBaseTransform` runs the element in passthrough, so
-//! a session that never resizes pays nothing and the producer's buffers reach the encoder
-//! untouched.
+//! The decision is made per buffer from the image's own size, never from the input caps:
+//! `interpipesrc` switches producers without always sending a caps event, so negotiated
+//! input caps can name a size the buffers no longer have, and a wrongly sized image
+//! reaching a Vulkan encoder is a GPU fault (NVIDIA Xid 31). A frame already at the output
+//! size goes downstream as a header copy of the producer's buffer, so a session that never
+//! resizes pays nothing on the GPU.
 //!
 //! Caps behave like `videoscale`: width/height are free on the other side, everything else
 //! (format, framerate, colorimetry, interlace mode) passes through, and fixation prefers
@@ -19,7 +22,7 @@ use gst_base::subclass::prelude::*;
 use std::sync::Mutex;
 use waylanddisplaycore::utils::video_info::EncodeTarget;
 use waylanddisplaycore::utils::vulkan_nv12::PixFmt;
-use waylanddisplaycore::utils::vulkan_scale::{ScaleOutput, VulkanScaler};
+use waylanddisplaycore::utils::vulkan_scale::{ScaleOutput, VulkanScaler, frame_size};
 use waylanddisplaycore::utils::vulkan_share::{self, VulkanShare};
 
 /// Output ring depth. The floor is the encoder's reference depth plus one in-flight
@@ -48,7 +51,6 @@ struct Settings {
 
 #[derive(Default)]
 struct State {
-    in_info: Option<gst_video::VideoInfo>,
     out_info: Option<gst_video::VideoInfo>,
     scaler: Option<VulkanScaler>,
 }
@@ -253,7 +255,8 @@ impl ElementImpl for VulkanScale {
 impl BaseTransformImpl for VulkanScale {
     const MODE: gst_base::subclass::BaseTransformMode =
         gst_base::subclass::BaseTransformMode::NeverInPlace;
-    const PASSTHROUGH_ON_SAME_CAPS: bool = true;
+    // Never passthrough: it would hand on whatever arrives, unchecked (see the module doc).
+    const PASSTHROUGH_ON_SAME_CAPS: bool = false;
     const TRANSFORM_IP_ON_PASSTHROUGH: bool = false;
 
     fn transform_caps(
@@ -291,17 +294,18 @@ impl BaseTransformImpl for VulkanScale {
                 out_info.format()
             ));
         }
-        let passthrough =
-            in_info.width() == out_info.width() && in_info.height() == out_info.height();
+        let same = in_info.width() == out_info.width() && in_info.height() == out_info.height();
         {
             let mut st = self.state.lock().unwrap();
-            // A live rung step lands here: dropping the old scaler releases its output
-            // ring and descriptor sets, and the next buffer builds one at the new size.
-            st.scaler = None;
-            st.in_info = Some(in_info.clone());
+            // The engine depends on the output size only: keep it across an input change,
+            // drop it (its output ring and descriptor sets) when the output size changes.
+            if st.out_info.as_ref().map(|i| (i.width(), i.height()))
+                != Some((out_info.width(), out_info.height()))
+            {
+                st.scaler = None;
+            }
             st.out_info = Some(out_info.clone());
         }
-        self.obj().set_passthrough(passthrough);
         gst::info!(
             CAT,
             imp = self,
@@ -311,7 +315,7 @@ impl BaseTransformImpl for VulkanScale {
             out_info.width(),
             out_info.height(),
             out_info.format(),
-            if passthrough { " (passthrough)" } else { "" }
+            if same { " (same size)" } else { "" }
         );
         self.obj().notify("current-width");
         self.obj().notify("current-height");
@@ -321,7 +325,6 @@ impl BaseTransformImpl for VulkanScale {
     fn stop(&self) -> Result<(), gst::ErrorMessage> {
         let mut st = self.state.lock().unwrap();
         st.scaler = None;
-        st.in_info = None;
         st.out_info = None;
         drop(st);
         self.share.clear();
@@ -337,13 +340,25 @@ impl BaseTransformImpl for VulkanScale {
         inbuf: gst_base::subclass::base_transform::InputBuffer,
     ) -> Result<gst_base::subclass::base_transform::PrepareOutputBufferSuccess, gst::FlowError>
     {
-        if self.obj().is_passthrough() {
-            return Ok(gst_base::subclass::base_transform::PrepareOutputBufferSuccess::InputBuffer);
-        }
         let inbuf = match inbuf {
             gst_base::subclass::base_transform::InputBuffer::Readable(b) => b.to_owned(),
             gst_base::subclass::base_transform::InputBuffer::Writable(b) => b.to_owned(),
         };
+        // A frame already at the output size goes on unscaled. A header copy, because
+        // BaseTransform takes the input buffer itself only in passthrough; the parent meta
+        // keeps the producer's slot held while the encoder reads it, as for our own output.
+        let out_size = self
+            .state
+            .lock()
+            .unwrap()
+            .out_info
+            .as_ref()
+            .map(|i| (i.width(), i.height()));
+        if out_size.is_some() && frame_size(&inbuf) == out_size {
+            let mut out = inbuf.copy();
+            gst::ParentBufferMeta::add(out.get_mut().unwrap(), &inbuf);
+            return Ok(gst_base::subclass::base_transform::PrepareOutputBufferSuccess::Buffer(out));
+        }
         let mut out = self.scale(&inbuf).map_err(|e| {
             gst::element_imp_error!(self, gst::ResourceError::Failed, ["{e}"]);
             gst::FlowError::Error

@@ -1,15 +1,8 @@
-//! `vulkanscale` — negotiation maths with no GPU, and one GPU-gated proof that a live
-//! mid-stream size change reaches the Vulkan encoder's bitstream.
+//! `vulkanscale`: negotiation maths with no GPU, and GPU-gated runs through a real Vulkan
+//! encoder while the producer changes size under a fixed output size.
 //!
-//! The GPU test is the answer to the open question from the 2026-08-16 spike: whether a
-//! Vulkan encoder survives `set_format` at a new size (DPB re-init) while running. It
-//! asserts on the **decoded** frame size: the chain ends `enc ! parse ! dec ! fakesink`
-//! and the size comes off the Vulkan decoder's src caps, which it derives from the SPS /
-//! sequence header it just parsed. That oracle is deliberate: `h264parse` lets the
-//! *upstream* caps override the SPS ("sps should give this but upstream overrides",
-//! gsth264parse.c), so on an image whose encoder does not refresh its src caps the parser
-//! reports the stale launch size for a bitstream that really did change. The decoder
-//! cannot be fooled that way.
+//! The GPU tests assert on the size of the image in every buffer the scaler hands the
+//! encoder, which is what the encoder reads, and that the encoder keeps producing frames.
 //!
 //! The source is `waylanddisplaysrc vulkan=true`, not
 //! `videotestsrc ! vulkanupload ! vulkancolorconvert`: a generic
@@ -19,18 +12,14 @@
 //! pic->img_view`) with or without this element. Only the producer's single multiplanar
 //! `VIDEO_ENCODE_SRC` image can feed these encoders at all.
 //!
-//! **These tests need `vulkan-enc-output-state-on-resize.patch` in the image's GStreamer.**
-//! Stock `vulkanh264enc`/`vulkanh265enc` early-return from `new_sequence` when the profile
-//! is unchanged, so a pure size change keeps the launch-size Vulkan video session and DPB
-//! pool and never refreshes the output caps. A step back UP then encodes into undersized
-//! DPB images: NVENC MMU-faults (Xid 31, `FAULT_PTE ACCESS_TYPE_VIRT_WRITE`) and the next
-//! `vkGetQueryPoolResults` returns `VK_ERROR_DEVICE_LOST`. It is nothing to do with this
-//! element -- the same failure reproduces with the compositor doing the resize and no
-//! `vulkanscale` in the graph -- but it is what `multi_session_live_resize` guards.
+//! None of these tests changes the encoder's own size mid-stream: a size change at the
+//! encoder needs encoder-side handling that GStreamer 1.28's Vulkan encoders lack, and is
+//! outside this element.
 
 use gst::prelude::*;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
+use waylanddisplaycore::utils::vulkan_scale::frame_size;
 
 static INIT: Once = Once::new();
 
@@ -123,10 +112,6 @@ fn vulkan_element(kind: &str, node: &str) -> Option<String> {
         .map(|f| f.name().to_string())
 }
 
-fn have(element: &str) -> bool {
-    gst::ElementFactory::find(element).is_some()
-}
-
 macro_rules! skip {
     ($($a:tt)*) => {{ eprintln!("skip: {}", format!($($a)*)); return; }};
 }
@@ -198,86 +183,114 @@ fn src_caps_query_honours_a_downstream_filter() {
     assert_eq!(s.get::<i32>("height").unwrap(), 720, "{caps}");
 }
 
-// ── GPU-gated: a live rung step through a real Vulkan encoder ────────────────
+// ── GPU-gated: the producer changes size under a fixed-size encoder ──────────
 
 #[derive(Default)]
 struct Seen {
-    /// Every distinct (width, height) the parser reported, in order.
-    sizes: Vec<(i32, i32)>,
+    /// Every distinct image size the scaler handed the encoder, in order.
+    sizes: Vec<(u32, u32)>,
+    /// Buffers out of the scaler, in all and since the last input step.
     buffers: u64,
-    /// Buffers counted since the flip was requested.
-    after_flip: Option<u64>,
+    since_step: u64,
+    /// Encoded frames out of the encoder.
+    encoded: u64,
 }
 
-/// The decoded sizes, the frame rate and the frame count of one [`flip`] run.
-type FlipResult = (Vec<(i32, i32)>, f64, u64);
+/// The sizes reaching the encoder, the encoder's frame rate and its frame count of one
+/// [`step_input`] run.
+type StepResult = (Vec<(u32, u32)>, f64, u64);
 
-/// Drive `waylanddisplaysrc(1080p) ! vulkanscale ! capsfilter(720p) ! enc ! parse` and
-/// flip the capsfilter to 1080p mid-stream. Returns the sizes the parser reported and the
-/// achieved frame rate.
+/// The input sizes [`step_input`] walks through: scale down, equal (no GPU work), scale
+/// up from a smaller source, and back. This is a streaming server's shared-producer
+/// shape: a session at one size watches a producer that another session resizes.
+const INPUT_STEPS: [(i32, i32); 4] = [(1920, 1080), (1280, 720), (960, 540), (1920, 1080)];
+
+/// Drive `waylanddisplaysrc ! capsfilter(in) ! vulkanscale ! capsfilter(1280x720) ! enc`
+/// and change the `in` capsfilter through `steps` mid-stream, 60 frames each. The encoder
+/// never sees a size change, so the test needs nothing from the encoder's own resize
+/// handling. The oracle is the size of the image in every buffer the scaler hands the
+/// encoder (not its caps), which is what an encoder reads: one at the wrong size is a GPU
+/// read past the image's end.
 ///
-/// `enc_caps` is an optional capsfilter placed on the ENCODER OUTPUT, written with a
-/// trailing `! ` when non-empty (e.g. `"! video/x-h265,profile=main "`). It exists
-/// because a Vulkan encoder whose src template advertises a profile its own
-/// `H265ProfileMap`/`H264ProfileMap` cannot map will happily negotiate that profile when
-/// downstream leaves it free, and then fail to open the video session. Pinning the
-/// profile keeps the test on the negotiation path a real encode pipeline uses.
-fn flip(
+/// With `stale_caps` every caps event after the first is dropped at the scaler's sink, so
+/// the element keeps believing the launch size while the buffers change: what
+/// `interpipesrc` does when it switches producers without a caps event.
+fn step_input(
     enc: &str,
     enc_caps: &str,
-    parse: &str,
-    dec: &str,
-    fmt: &str,
     node: &str,
-) -> Result<FlipResult, String> {
+    steps: &[(i32, i32)],
+    stale_caps: bool,
+) -> Result<StepResult, String> {
+    let caps = |(w, h): (i32, i32)| {
+        gst::Caps::builder("video/x-raw")
+            .features(["memory:VulkanImage"])
+            .field("format", "NV12")
+            .field("width", w)
+            .field("height", h)
+            .field("framerate", gst::Fraction::new(60, 1))
+            .build()
+    };
+    let (w0, h0) = steps[0];
     let desc = format!(
         "waylanddisplaysrc render-node={node} vulkan=true \
-         ! video/x-raw(memory:VulkanImage),format={fmt},width=1920,height=1080,framerate=60/1 \
+         ! capsfilter name=in caps=video/x-raw\\(memory:VulkanImage\\),format=NV12,width={w0},height={h0},framerate=60/1 \
          ! vulkanscale name=scale \
-         ! capsfilter name=cf caps=video/x-raw\\(memory:VulkanImage\\),format={fmt},width=1280,height=720 \
-         ! {enc} {enc_caps}! {parse} ! {dec} ! fakesink name=sink sync=false"
+         ! capsfilter caps=video/x-raw\\(memory:VulkanImage\\),format=NV12,width=1280,height=720 \
+         ! {enc} {enc_caps}! fakesink name=sink sync=false"
     );
     let pipeline = gst::parse::launch(&desc)
         .map_err(|e| format!("parse: {e}"))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| "not a pipeline".to_string())?;
-    let cf = pipeline.by_name("cf").unwrap();
+    let input = pipeline.by_name("in").unwrap();
     let scale = pipeline.by_name("scale").unwrap();
     let sink = pipeline.by_name("sink").unwrap();
+    if stale_caps {
+        let first = std::sync::atomic::AtomicBool::new(true);
+        scale.static_pad("sink").unwrap().add_probe(
+            gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, info| match &info.data {
+                Some(gst::PadProbeData::Event(e)) if e.type_() == gst::EventType::Caps => {
+                    if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        gst::PadProbeReturn::Ok
+                    } else {
+                        gst::PadProbeReturn::Drop
+                    }
+                }
+                _ => gst::PadProbeReturn::Ok,
+            },
+        );
+    }
 
     let seen = Arc::new(Mutex::new(Seen::default()));
     {
         let seen = Arc::clone(&seen);
-        sink.static_pad("sink").unwrap().add_probe(
-            gst::PadProbeType::BUFFER | gst::PadProbeType::EVENT_DOWNSTREAM,
-            move |pad, info| {
-                let mut s = seen.lock().unwrap();
-                match &info.data {
-                    Some(gst::PadProbeData::Buffer(_)) => {
-                        s.buffers += 1;
-                        if let Some(n) = s.after_flip.as_mut() {
-                            *n += 1;
-                        }
+        scale
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(b)) = &info.data {
+                    let wh = frame_size(b).unwrap_or((0, 0));
+                    let mut s = seen.lock().unwrap();
+                    s.buffers += 1;
+                    s.since_step += 1;
+                    if s.sizes.last() != Some(&wh) {
+                        eprintln!("  image to the encoder -> {}x{}", wh.0, wh.1);
+                        s.sizes.push(wh);
                     }
-                    Some(gst::PadProbeData::Event(e)) => {
-                        if let gst::EventView::Caps(c) = e.view() {
-                            let st = c.caps().structure(0).unwrap();
-                            let wh = (
-                                st.get::<i32>("width").unwrap_or(0),
-                                st.get::<i32>("height").unwrap_or(0),
-                            );
-                            if s.sizes.last() != Some(&wh) {
-                                eprintln!("  decoded frame size -> {}x{}", wh.0, wh.1);
-                                s.sizes.push(wh);
-                            }
-                        }
-                        let _ = pad;
-                    }
-                    _ => {}
                 }
                 gst::PadProbeReturn::Ok
-            },
-        );
+            });
+    }
+    {
+        let seen = Arc::clone(&seen);
+        sink.static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                seen.lock().unwrap().encoded += 1;
+                gst::PadProbeReturn::Ok
+            });
     }
 
     pipeline
@@ -286,11 +299,10 @@ fn flip(
 
     let bus = pipeline.bus().unwrap();
     let start = Instant::now();
-    let mut flipped = false;
+    let mut step = 0;
     let mut err: Option<String> = None;
-    let deadline = std::time::Duration::from_secs(30);
     let mut first_frame_at: Option<Instant> = None;
-    while start.elapsed() < deadline {
+    while start.elapsed() < std::time::Duration::from_secs(30) {
         if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100))
             && let gst::MessageView::Error(e) = msg.view()
         {
@@ -302,197 +314,185 @@ fn flip(
             ));
             break;
         }
-        let (n, after) = {
+        let (n, since) = {
             let s = seen.lock().unwrap();
-            (s.buffers, s.after_flip.unwrap_or(0))
+            (s.buffers, s.since_step)
         };
         if n > 0 && first_frame_at.is_none() {
             first_frame_at = Some(Instant::now());
         }
-        if !flipped && n >= 60 {
-            eprintln!("  flipping capsfilter -> 1920x1080 after {n} frames");
-            cf.set_property(
-                "caps",
-                gst::Caps::builder("video/x-raw")
-                    .features(["memory:VulkanImage"])
-                    .field("format", fmt)
-                    .field("width", 1920i32)
-                    .field("height", 1080i32)
-                    .build(),
-            );
-            seen.lock().unwrap().after_flip = Some(0);
-            flipped = true;
-        }
-        if flipped && after >= 60 {
-            break;
+        if since >= 60 {
+            step += 1;
+            if step == steps.len() {
+                break;
+            }
+            let (w, h) = steps[step];
+            eprintln!("  input -> {w}x{h} after {n} frames");
+            input.set_property("caps", caps((w, h)));
+            seen.lock().unwrap().since_step = 0;
         }
     }
-    // Steady-state rate over the frames that flowed after the first one.
     let elapsed = first_frame_at
         .map(|t| t.elapsed().as_secs_f64())
         .unwrap_or(0.0);
-    let (sizes, buffers, cw) = {
+    let (sizes, buffers, encoded) = {
         let s = seen.lock().unwrap();
-        (
-            s.sizes.clone(),
-            s.buffers,
-            scale.property::<i32>("current-width"),
-        )
+        (s.sizes.clone(), s.buffers, s.encoded)
     };
-    eprintln!("  vulkanscale current-width property = {cw}");
     let _ = pipeline.set_state(gst::State::Null);
     if let Some(e) = err {
         return Err(format!("{e} (sizes so far: {sizes:?})"));
     }
+    if step < steps.len() {
+        return Err(format!(
+            "stalled at input step {step} after {buffers} frames (sizes: {sizes:?})"
+        ));
+    }
     let fps = if elapsed > 0.0 {
-        (buffers.saturating_sub(1)) as f64 / elapsed
+        (encoded.saturating_sub(1)) as f64 / elapsed
     } else {
         0.0
     };
-    Ok((sizes, fps, buffers))
+    Ok((sizes, fps, encoded))
 }
 
-fn run_flip_for(enc: &str, enc_caps: &str, parse: &str, dec: &str, fmt: &str) {
+fn run_step_for(codec: &str) {
     init();
-    let Some(node) = render_node_for(&["nvidia"]) else {
-        skip!("no nvidia render node")
+    let Some(node) = render_node_for(&["nvidia", "amdgpu"]) else {
+        skip!("no nvidia or amd render node")
     };
-    if !have(enc) {
-        skip!("no {enc} in this build/driver");
-    }
-    if !have(parse) {
-        skip!("no {parse}");
-    }
-    if !have(dec) {
-        skip!("no {dec} (the bitstream oracle)");
-    }
-    let (sizes, fps, buffers) = match flip(enc, enc_caps, parse, dec, fmt, &node) {
+    let Some(enc) = vulkan_element(&format!("{codec}enc"), &node) else {
+        skip!("no Vulkan {codec} encoder on {node}");
+    };
+    // `vulkanh265enc`'s src template advertises main-444, which its profile map cannot
+    // open: pin main, as a real encode pipeline does.
+    let enc_caps = if codec == "h265" {
+        "! video/x-h265,profile=main "
+    } else {
+        ""
+    };
+    let (sizes, fps, encoded) = match step_input(&enc, enc_caps, &node, &INPUT_STEPS, false) {
         Ok(v) => v,
-        // The encoder could not even open a video session on this driver — nothing to do
-        // with the scaler (the same pipeline without `vulkanscale` fails identically), so
-        // report it as unrunnable rather than as a resize regression.
+        // The encoder could not open a video session on this driver: nothing to do with
+        // the scaler (the same pipeline without it fails identically).
         Err(e) if e.contains("Unable to start vulkan encoder") => {
             skip!("{enc}: no usable Vulkan video session on this driver: {e}")
         }
         Err(e) => panic!("{enc}: {e}"),
     };
-    eprintln!("{enc}: sizes={sizes:?} frames={buffers} fps={fps:.1}");
+    eprintln!("{enc}: sizes={sizes:?} encoded={encoded} fps={fps:.1}");
     assert_eq!(
-        sizes.first().copied(),
-        Some((1280, 720)),
-        "{enc}: the first decoded size must be 1280x720, got {sizes:?}"
+        sizes,
+        vec![(1280, 720)],
+        "{enc}: every image must reach the encoder at the output size"
     );
+    // Not 55+: `cargo test` runs the other GPU tests alongside, and a small iGPU then
+    // encodes ~52 fps while the same test alone holds 60.
     assert!(
-        sizes.contains(&(1920, 1080)),
-        "{enc}: the mid-stream flip must reach the bitstream, got {sizes:?}"
-    );
-    assert!(
-        fps >= 55.0,
-        "{enc}: expected >= 55 fps sustained at 1080p60 input, got {fps:.1}"
+        fps >= 45.0,
+        "{enc}: expected >= 45 fps encoded at 60 fps input, got {fps:.1}"
     );
 }
 
 #[test]
-#[ignore = "needs an nvidia GPU with vulkanh264enc; run via ci/harness.sh gpu"]
-fn h264_live_resize_reaches_the_bitstream() {
-    run_flip_for("vulkanh264enc", "", "h264parse", "vulkanh264dec", "NV12");
+#[ignore = "needs a GPU with Vulkan H.264 encode; run via ci/harness.sh gpu"]
+fn h264_input_steps_keep_the_output_size() {
+    run_step_for("h264");
 }
 
 #[test]
-#[ignore = "needs an nvidia GPU with vulkanh265enc; run via ci/harness.sh gpu"]
-fn h265_live_resize_reaches_the_bitstream() {
-    // NOT a Main-10-only encoder, and NOT a driver limitation — that was this test's
-    // own misdiagnosis. `vulkanh265enc`'s src template advertises
-    // `{ main, main-10, main-444 }`, but `H265ProfileMap[]` in vkh265enc.c maps only
-    // main / main-10 / main-still-picture. With downstream free, negotiation lands on
-    // `main-444`, `gst_vulkan_h265_profile_type()` returns
-    // STD_VIDEO_H265_PROFILE_IDC_INVALID, and the driver correctly rejects it with
-    // `Video profile format not supported (-1000023003)` from
-    // vkGetPhysicalDeviceVideoCapabilitiesKHR. Pinning `profile=main` makes 8-bit NV12
-    // HEVC work.
-    run_flip_for(
-        "vulkanh265enc",
-        "! video/x-h265,profile=main ",
-        "h265parse",
-        "vulkanh265dec",
-        "NV12",
-    );
+#[ignore = "needs a GPU with Vulkan H.265 encode; run via ci/harness.sh gpu"]
+fn h265_input_steps_keep_the_output_size() {
+    run_step_for("h265");
 }
 
 #[test]
-#[ignore = "needs an nvidia GPU with the vendored vulkanav1enc; run via ci/harness.sh gpu"]
-fn av1_live_resize_reaches_the_bitstream() {
-    run_flip_for("vulkanav1enc", "", "av1parse", "vulkanav1dec", "NV12");
+#[ignore = "needs a GPU with Vulkan AV1 encode; run via ci/harness.sh gpu"]
+fn av1_input_steps_keep_the_output_size() {
+    run_step_for("av1");
 }
 
-/// Two sequential encode sessions in ONE process, each stepping down and back up. The
-/// streaming server may run many sessions per process, so this is the shape production
-/// has — and the shape that caught the encoder's stale video session / DPB pool: the
-/// SECOND session's step back up used to MMU-fault the GPU (Xid 31) and surface as
-/// `VK_ERROR_DEVICE_LOST` from `vkGetQueryPoolResults`, while the first session was fine.
+/// Two sequential sessions in one process: a streaming server runs many, so the scaler's
+/// per-session engine and the borrowed device must come apart cleanly at stop().
 #[test]
-#[ignore = "needs an nvidia GPU with vulkanh264enc; run via ci/harness.sh gpu"]
-fn multi_session_live_resize() {
+#[ignore = "needs a GPU with Vulkan H.264 encode; run via ci/harness.sh gpu"]
+fn two_sessions_in_one_process() {
     init();
-    let Some(node) = render_node_for(&["nvidia"]) else {
-        skip!("no nvidia render node")
+    let Some(node) = render_node_for(&["nvidia", "amdgpu"]) else {
+        skip!("no nvidia or amd render node")
     };
-    for el in ["vulkanh264enc", "h264parse", "vulkanh264dec"] {
-        if !have(el) {
-            skip!("no {el}");
-        }
-    }
+    let Some(enc) = vulkan_element("h264enc", &node) else {
+        skip!("no Vulkan h264 encoder on {node}");
+    };
     for session in 1..=2 {
-        let (sizes, _, _) = flip(
-            "vulkanh264enc",
-            "",
-            "h264parse",
-            "vulkanh264dec",
-            "NV12",
-            &node,
-        )
-        .unwrap_or_else(|e| {
-            panic!(
-                "session {session}: {e}\n\
-                     A device loss here means the image lacks \
-                     deploy/patches/vulkan/vulkan-enc-output-state-on-resize.patch: the \
-                     encoder kept the launch-size video session and DPB pool across the \
-                     size change."
-            )
-        });
-        assert_eq!(
-            sizes,
-            vec![(1280, 720), (1920, 1080)],
-            "session {session}: both sizes must reach the bitstream"
-        );
+        let (sizes, _, _) = step_input(&enc, "", &node, &INPUT_STEPS, false)
+            .unwrap_or_else(|e| panic!("session {session}: {e}"));
+        assert_eq!(sizes, vec![(1280, 720)], "session {session}");
     }
 }
 
-/// At the launch size the element must cost nothing: `GstBaseTransform` passthrough means
-/// the producer's buffer reaches the encoder unchanged, which is the whole reason the
-/// scaler can sit in the graph permanently.
+/// The producer changes size with no caps event reaching the scaler, starting from the
+/// output size. Each image must still reach the encoder at the output size: a smaller one
+/// handed on unchecked is an encoder read past its end (an MMU fault on NVIDIA).
 #[test]
-#[ignore = "needs an nvidia GPU with vulkanh264enc; run via ci/harness.sh gpu"]
-fn equal_size_is_passthrough() {
+#[ignore = "needs a GPU with Vulkan H.264 encode; run via ci/harness.sh gpu"]
+fn sizes_follow_the_buffers_not_the_caps() {
     init();
-    let Some(node) = render_node_for(&["nvidia"]) else {
-        skip!("no nvidia render node")
+    let Some(node) = render_node_for(&["nvidia", "amdgpu"]) else {
+        skip!("no nvidia or amd render node")
     };
-    if !have("vulkanh264enc") {
-        skip!("no vulkanh264enc");
-    }
+    let Some(enc) = vulkan_element("h264enc", &node) else {
+        skip!("no Vulkan h264 encoder on {node}");
+    };
+    let steps = [(1280, 720), (960, 540), (1920, 1080), (1280, 720)];
+    let (sizes, _, _) =
+        step_input(&enc, "", &node, &steps, true).unwrap_or_else(|e| panic!("{enc}: {e}"));
+    assert_eq!(
+        sizes,
+        vec![(1280, 720)],
+        "{enc}: every image at the output size"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU with a Vulkan h264 encoder; run via ci/harness.sh gpu"]
+fn equal_size_costs_no_gpu_work() {
+    init();
+    let Some(node) = render_node_for(&["nvidia", "amdgpu"]) else {
+        skip!("no nvidia or amd render node")
+    };
+    let Some(enc) = vulkan_element("h264enc", &node) else {
+        skip!("no Vulkan h264 encoder on {node}");
+    };
     let desc = format!(
         "waylanddisplaysrc render-node={node} vulkan=true num-buffers=30 \
          ! video/x-raw(memory:VulkanImage),format=NV12,width=1280,height=720,framerate=60/1 \
          ! vulkanscale name=scale \
          ! capsfilter caps=video/x-raw\\(memory:VulkanImage\\),format=NV12,width=1280,height=720 \
-         ! vulkanh264enc ! h264parse ! fakesink sync=false"
+         ! {enc} ! h264parse ! fakesink sync=false"
     );
     let pipeline = gst::parse::launch(&desc)
         .expect("parse")
         .downcast::<gst::Pipeline>()
         .unwrap();
     let scale = pipeline.by_name("scale").unwrap();
+    // The first memory of every buffer on each side of the scaler: equal means the producer's
+    // image went on as is.
+    let mems = |pad: &str| {
+        let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let s = Arc::clone(&seen);
+        scale
+            .static_pad(pad)
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(b)) = &info.data {
+                    s.lock().unwrap().push(b.peek_memory(0).as_ptr() as usize);
+                }
+                gst::PadProbeReturn::Ok
+            });
+        seen
+    };
+    let (before, after) = (mems("sink"), mems("src"));
     pipeline.set_state(gst::State::Playing).expect("playing");
     let bus = pipeline.bus().unwrap();
     let mut eos = false;
@@ -509,16 +509,14 @@ fn equal_size_is_passthrough() {
             _ => {}
         }
     }
-    let passthrough = scale
-        .downcast_ref::<gst_base::BaseTransform>()
-        .map(|t| {
-            use gst_base::prelude::BaseTransformExt;
-            t.is_passthrough()
-        })
-        .unwrap_or(false);
     let _ = pipeline.set_state(gst::State::Null);
     assert!(eos, "pipeline did not reach EOS");
-    assert!(passthrough, "equal in/out size must engage passthrough");
+    let (before, after) = (before.lock().unwrap(), after.lock().unwrap());
+    assert!(!after.is_empty(), "no buffers left the scaler");
+    assert_eq!(
+        *before, *after,
+        "at equal size the producer's images must reach the encoder unscaled"
+    );
 }
 
 /// A scaled frame leaves with the PTS, DTS and duration it came in with. `prepare_output_buffer`
