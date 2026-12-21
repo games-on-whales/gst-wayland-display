@@ -502,6 +502,10 @@ impl WaylandClient {
         self.state.windows[idx].ack_last();
     }
 
+    pub fn toplevel(&self, idx: usize) -> &xdg_toplevel::XdgToplevel {
+        &self.state.windows[idx].xdg_toplevel
+    }
+
     /// Commit window `idx`'s surface.
     pub fn commit_window(&self, idx: usize) {
         self.state.windows[idx].commit();

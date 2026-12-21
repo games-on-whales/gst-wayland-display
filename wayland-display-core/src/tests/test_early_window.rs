@@ -336,3 +336,44 @@ fn window_destroyed_after_configure_is_not_reconfigured() {
     assert_eq!(f.server.space.elements().count(), 1);
     assert!(f.server.pending_windows.is_empty());
 }
+
+fn check_initial_mode_request(request: impl Fn(&xdg_toplevel::XdgToplevel)) {
+    let mut f = Fixture::new();
+    f.client.create_window_uncommitted();
+    request(f.client.toplevel(0));
+    f.round_trip();
+    assert_eq!(f.client.configure_count(), 0);
+
+    f.client.commit_window(0);
+    f.round_trip();
+    assert_configures(&f, 0, 1, (320, 240));
+
+    // After the handshake, a repeat request still needs a configure.
+    f.client.ack_window(0);
+    request(f.client.toplevel(0));
+    f.round_trip();
+    assert_configures(&f, 0, 2, (320, 240));
+}
+
+#[test]
+fn fullscreen_request_before_initial_commit() {
+    check_initial_mode_request(|top| top.set_fullscreen(None));
+}
+
+#[test]
+fn maximize_request_before_initial_commit() {
+    check_initial_mode_request(xdg_toplevel::XdgToplevel::set_maximized);
+}
+
+#[test]
+fn fullscreen_request_while_waiting_for_output() {
+    let mut f = Fixture::without_output();
+    f.client.create_window();
+    f.round_trip();
+    f.client.toplevel(0).set_fullscreen(None);
+    f.round_trip();
+    assert_eq!(f.client.configure_count(), 0);
+
+    apply(&mut f, 640, 480);
+    assert_configures(&f, 0, 1, (640, 480));
+}
