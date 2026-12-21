@@ -382,6 +382,40 @@ pub struct GsCUDABuf {
 
 #[cfg(feature = "cuda")]
 impl GsCUDABuf {
+    pub(crate) fn for_output(
+        node: DrmNode,
+        context: Arc<Mutex<CUDAContext>>,
+        info: VideoInfoDmaDrm,
+        renderer: &GlesRenderer,
+    ) -> Option<Self> {
+        let display = renderer.egl_context().display().get_display_handle().handle;
+        let pool = Arc::new(Mutex::new(None));
+        if info.format() != VideoFormat::Nv12 {
+            return Self::new(node, context, info, pool, &display);
+        }
+
+        // CUDA writes linear NV12 but GLES still renders AR24. Keep the actual
+        // render modifier for subsequent GetSupportedDmaFormats queries.
+        let formats = Bind::<Dmabuf>::supported_formats(renderer)?;
+        let target = formats.iter().find(|f| f.code == DrmFourcc::Argb8888)?;
+        let bgra = VideoInfo::builder(VideoFormat::Bgra, info.width(), info.height())
+            .fps(info.fps())
+            .build()
+            .ok()?;
+        let render_info = VideoInfoDmaDrm::new(bgra, target.code as u32, target.modifier.into());
+        let buf = Self::new(node, context, render_info, pool, &display)?;
+        {
+            let ctx = buf.cuda_context.lock().ok()?;
+            buf.cuda_image
+                .lock()
+                .ok()?
+                .prepare_nv12(info, &ctx)
+                .inspect_err(|err| tracing::error!("CUDA NV12 setup failed: {err}"))
+                .ok()?;
+        }
+        Some(buf)
+    }
+
     /// The `EGLImage` handle is not dereferenced in Rust and EGL objects are usable from any
     /// thread, so sharing it behind an `Arc` is sound even though it is neither `Send` nor
     /// `Sync`.
@@ -417,13 +451,15 @@ impl GsCUDABuf {
             Ok(buffer) => {
                 // Create EGLImage once during initialization
                 let egl_image = EGLImage::from(&buffer, egl_display)
-                    .expect("Failed to create EGLImage from DMA-BUF");
+                    .inspect_err(|e| tracing::error!("CUDA EGL image import failed: {e}"))
+                    .ok()?;
 
                 // Create CUDAImage once during initialization
                 let cuda_image = {
                     let ctx = cuda_context.lock().unwrap();
                     CUDAImage::from(egl_image, &ctx)
-                        .expect("Failed to create CUDA image from EGLImage")
+                        .inspect_err(|e| tracing::error!("CUDA image import failed: {e}"))
+                        .ok()?
                 };
 
                 Some(GsCUDABuf {
@@ -1177,6 +1213,55 @@ mod tests {
         assert_eq!(buf_meta.width(), w as u32);
         assert_eq!(buf_meta.height(), h as u32);
         assert_eq!(buf_meta.n_planes(), 1);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs an Nvidia GPU, CUDA and NVRTC; run via ci/harness.sh gpu"]
+    fn test_cuda_nv12_pixels() {
+        test_init();
+        let Some(node) = pick_render_node(&["nvidia"]) else {
+            skip!("no Nvidia render node");
+        };
+        if cuda::init_cuda().is_err() || !cuda::nvrtc_available() {
+            skip!("CUDA or NVRTC not available");
+        }
+        let mut renderer = setup_renderer(Some(node));
+        let ctx = Arc::new(Mutex::new(CUDAContext::new(0).unwrap()));
+        // Odd quadrant sizes place four different pixels in the middle UV
+        // sample. This also exercises padding and a partial last thread block.
+        let (w, h) = (102, 106);
+        let info = VideoInfo::builder(VideoFormat::Nv12, w, h).build().unwrap();
+        let drm = VideoInfoDmaDrm::from_video_info(&info, 0).unwrap();
+        let cuda = GsCUDABuf::for_output(node, ctx, drm, &renderer).unwrap();
+        let mut render = GsBufferType::CUDA(cuda);
+        let output = render.clone();
+        let mut target = render.bind(&mut renderer).unwrap();
+        render_into(&mut renderer, &mut target, w as i32, h as i32);
+        let buffer = output
+            .to_gs_buffer(&mut target, &mut renderer, FrameColor::default())
+            .unwrap();
+        let meta = buffer.meta::<VideoMeta>().unwrap();
+        assert_eq!(meta.format(), VideoFormat::Nv12);
+        assert_eq!(meta.n_planes(), 2);
+        let mapped = buffer.map_readable().unwrap();
+        for (x, y, expected) in [
+            (0, 0, [63, 102, 240]),
+            (100, 0, [173, 42, 26]),
+            (0, 104, [32, 240, 118]),
+            (100, 104, [219, 16, 138]),
+            (50, 52, [63, 100, 131]),
+        ] {
+            let luma = meta.offset()[0] + y * meta.stride()[0] as usize + x;
+            let uv = meta.offset()[1] + y / 2 * meta.stride()[1] as usize + x;
+            let sample = [mapped[luma], mapped[uv], mapped[uv + 1]];
+            for (value, wanted) in sample.into_iter().zip(expected) {
+                assert!(
+                    value.abs_diff(wanted) <= 1,
+                    "NV12 at ({x}, {y}): {sample:?} vs {expected:?}"
+                );
+            }
+        }
     }
 
     #[test]

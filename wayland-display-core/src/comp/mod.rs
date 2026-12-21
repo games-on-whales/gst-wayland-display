@@ -68,8 +68,6 @@ use smithay::{
     },
 };
 use std::os::fd::OwnedFd;
-#[cfg(feature = "cuda")]
-use std::sync::Mutex;
 use std::{
     collections::{HashMap, HashSet},
     ffi::CString,
@@ -915,18 +913,11 @@ pub(crate) fn apply_video_info(
                 }
                 #[cfg(feature = "cuda")]
                 GstVideoInfo::CUDA(base_info) => {
-                    let egl_display = state
-                        .renderer
-                        .egl_context()
-                        .display()
-                        .get_display_handle()
-                        .handle;
-                    state.output_buffer = GsCUDABuf::new(
+                    state.output_buffer = GsCUDABuf::for_output(
                         render_node.unwrap(),
                         base_info.cuda_context,
                         base_info.video_info,
-                        Arc::new(Mutex::new(None)),
-                        &egl_display,
+                        &state.renderer,
                     )
                     .map(GsBufferType::CUDA);
                 }
