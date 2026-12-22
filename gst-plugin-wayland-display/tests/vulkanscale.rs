@@ -1,0 +1,617 @@
+//! `vulkanscale`: negotiation maths with no GPU, and GPU-gated runs through a real Vulkan
+//! encoder while the producer changes size under a fixed output size.
+//!
+//! The GPU tests assert on the size of the image in every buffer the scaler hands the
+//! encoder, which is what the encoder reads, and that the encoder keeps producing frames.
+//!
+//! The source is `waylanddisplaysrc vulkan=true`, not
+//! `videotestsrc ! vulkanupload ! vulkancolorconvert`: a generic
+//! `GstVulkanImageBufferPool` hands out one single-plane image per plane, and
+//! `gst_vulkan_video_image_create_view` returns NULL for any buffer with more than one
+//! memory, so that chain aborts inside `gst_vulkan_encoder_encode` (`pic->in_buffer &&
+//! pic->img_view`) with or without this element. Only the producer's single multiplanar
+//! `VIDEO_ENCODE_SRC` image can feed these encoders at all.
+//!
+//! None of these tests changes the encoder's own size mid-stream: a size change at the
+//! encoder needs encoder-side handling that GStreamer 1.28's Vulkan encoders lack, and is
+//! outside this element.
+
+use gst::prelude::*;
+use std::sync::{Arc, Mutex, Once};
+use std::time::Instant;
+use waylanddisplaycore::utils::vulkan_scale::frame_size;
+
+static INIT: Once = Once::new();
+
+fn init() {
+    INIT.call_once(|| {
+        gst::init().expect("gst init");
+        gstwaylanddisplaysrc::plugin_register_static().expect("register plugin");
+        ensure_runtime_dir();
+    });
+}
+
+fn ensure_runtime_dir() {
+    use std::os::unix::fs::PermissionsExt;
+    let ok = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|d| std::path::Path::new(&d).is_dir())
+        .unwrap_or(false);
+    if !ok {
+        let dir = std::env::temp_dir().join(format!("wlrun-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create XDG_RUNTIME_DIR");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok();
+        unsafe { std::env::set_var("XDG_RUNTIME_DIR", &dir) };
+    }
+}
+
+fn render_node_for(drivers: &[&str]) -> Option<String> {
+    // ci/harness.sh pins the GPU under test; honour it so a multi-GPU host validates each.
+    let selected =
+        std::env::var_os("VULKAN_ENC_NODE").or_else(|| std::env::var_os("NV12_TEST_NODE"));
+    for e in std::fs::read_dir("/dev/dri").ok()?.flatten() {
+        if selected
+            .as_ref()
+            .is_some_and(|node| e.path() != std::path::Path::new(node))
+        {
+            continue;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("renderD") {
+            continue;
+        }
+        let drv = std::fs::read_to_string(format!("/sys/class/drm/{name}/device/uevent"))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("DRIVER=").map(str::to_owned))
+            })
+            .unwrap_or_default();
+        if drivers.contains(&drv.as_str()) {
+            return Some(format!("/dev/dri/{name}"));
+        }
+    }
+    None
+}
+
+/// The Vulkan video element `vulkan<codec><role>` (`kind` is e.g. `h264enc`, `h265dec`) on
+/// the GPU behind `node`. GStreamer gives only the first Vulkan device the plain name; the
+/// others register as `vulkan<codec>device<N><role>`, with the device name at the end of
+/// the long name, so on a multi-GPU host the plain element may be on another GPU or absent.
+fn vulkan_element(kind: &str, node: &str) -> Option<String> {
+    let card = node.rsplit('/').next()?;
+    let vendor = match std::fs::read_to_string(format!("/sys/class/drm/{card}/device/vendor"))
+        .ok()?
+        .trim()
+    {
+        "0x10de" => "NVIDIA",
+        "0x1002" => "AMD",
+        "0x8086" => "Intel",
+        _ => return None,
+    };
+    let (codec, role) = kind.split_at(kind.len().checked_sub(3)?);
+    let prefix = format!("vulkan{codec}");
+    gst::ElementFactory::factories_with_type(gst::ElementFactoryType::ANY, gst::Rank::NONE)
+        .into_iter()
+        .filter(|f| {
+            let name = f.name();
+            let Some(index) = name
+                .strip_prefix(prefix.as_str())
+                .and_then(|n| n.strip_suffix(role))
+            else {
+                return false;
+            };
+            index.is_empty()
+                || index
+                    .strip_prefix("device")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .find(|f| {
+            f.metadata(gst::ELEMENT_METADATA_LONGNAME)
+                .is_some_and(|l| l.contains(&format!(" on {vendor}")))
+        })
+        .map(|f| f.name().to_string())
+}
+
+macro_rules! skip {
+    ($($a:tt)*) => {{ eprintln!("skip: {}", format!($($a)*)); return; }};
+}
+
+// ── GPU-free: the element and its negotiation ────────────────────────────────
+
+#[test]
+fn element_is_registered_with_the_vulkan_image_caps() {
+    init();
+    let el = gst::ElementFactory::make("vulkanscale")
+        .build()
+        .expect("vulkanscale must be registered by plugin_init");
+    let tmpl = el
+        .pad_template("sink")
+        .expect("sink pad template")
+        .caps()
+        .to_string();
+    assert!(tmpl.contains("memory:VulkanImage"), "{tmpl}");
+    assert!(tmpl.contains("NV12"), "{tmpl}");
+    assert!(tmpl.contains("P010_10LE"), "{tmpl}");
+}
+
+#[test]
+fn defaults_are_bilinear_and_no_negotiated_size() {
+    init();
+    let el = gst::ElementFactory::make("vulkanscale").build().unwrap();
+    assert_eq!(el.property::<i32>("current-width"), 0);
+    assert_eq!(el.property::<i32>("current-height"), 0);
+    // `method` round-trips through its nick, which is how a pipeline description sets it.
+    el.set_property_from_str("method", "nearest");
+    el.set_property_from_str("method", "bilinear");
+}
+
+/// The src pad must offer any size for a fixed sink size — that freedom is what lets a
+/// downstream capsfilter pick a rung.
+#[test]
+fn src_caps_query_frees_the_size() {
+    init();
+    let el = gst::ElementFactory::make("vulkanscale").build().unwrap();
+    let src = el.static_pad("src").unwrap();
+    let caps = src.query_caps(None);
+    let s = caps.structure(0).expect("a structure");
+    assert!(
+        s.get::<gst::IntRange<i32>>("width").is_ok(),
+        "width should be a range, got {caps}"
+    );
+    assert!(
+        s.get::<gst::IntRange<i32>>("height").is_ok(),
+        "height should be a range, got {caps}"
+    );
+}
+
+/// …and a downstream filter must be able to pin it, which is the rung actually taking
+/// effect.
+#[test]
+fn src_caps_query_honours_a_downstream_filter() {
+    init();
+    let el = gst::ElementFactory::make("vulkanscale").build().unwrap();
+    let src = el.static_pad("src").unwrap();
+    let filter = gst::Caps::builder("video/x-raw")
+        .features(["memory:VulkanImage"])
+        .field("format", "NV12")
+        .field("width", 1280i32)
+        .field("height", 720i32)
+        .build();
+    let caps = src.query_caps(Some(&filter));
+    let s = caps.structure(0).expect("a structure");
+    assert_eq!(s.get::<i32>("width").unwrap(), 1280, "{caps}");
+    assert_eq!(s.get::<i32>("height").unwrap(), 720, "{caps}");
+}
+
+// ── GPU-gated: the producer changes size under a fixed-size encoder ──────────
+
+#[derive(Default)]
+struct Seen {
+    /// Every distinct image size the scaler handed the encoder, in order.
+    sizes: Vec<(u32, u32)>,
+    /// Buffers out of the scaler, in all and since the last input step.
+    buffers: u64,
+    since_step: u64,
+    /// Encoded frames out of the encoder.
+    encoded: u64,
+}
+
+/// The sizes reaching the encoder, the encoder's frame rate and its frame count of one
+/// [`step_input`] run.
+type StepResult = (Vec<(u32, u32)>, f64, u64);
+
+/// The input sizes [`step_input`] walks through: scale down, equal (no GPU work), scale
+/// up from a smaller source, and back. This is a streaming server's shared-producer
+/// shape: a session at one size watches a producer that another session resizes.
+const INPUT_STEPS: [(i32, i32); 4] = [(1920, 1080), (1280, 720), (960, 540), (1920, 1080)];
+
+/// Drive `waylanddisplaysrc ! capsfilter(in) ! vulkanscale ! capsfilter(1280x720) ! enc`
+/// and change the `in` capsfilter through `steps` mid-stream, 60 frames each. The encoder
+/// never sees a size change, so the test needs nothing from the encoder's own resize
+/// handling. The oracle is the size of the image in every buffer the scaler hands the
+/// encoder (not its caps), which is what an encoder reads: one at the wrong size is a GPU
+/// read past the image's end.
+///
+/// With `stale_caps` every caps event after the first is dropped at the scaler's sink, so
+/// the element keeps believing the launch size while the buffers change: what
+/// `interpipesrc` does when it switches producers without a caps event.
+fn step_input(
+    enc: &str,
+    enc_caps: &str,
+    node: &str,
+    steps: &[(i32, i32)],
+    stale_caps: bool,
+) -> Result<StepResult, String> {
+    let caps = |(w, h): (i32, i32)| {
+        gst::Caps::builder("video/x-raw")
+            .features(["memory:VulkanImage"])
+            .field("format", "NV12")
+            .field("width", w)
+            .field("height", h)
+            .field("framerate", gst::Fraction::new(60, 1))
+            .build()
+    };
+    let (w0, h0) = steps[0];
+    let desc = format!(
+        "waylanddisplaysrc render-node={node} vulkan=true \
+         ! capsfilter name=in caps=video/x-raw\\(memory:VulkanImage\\),format=NV12,width={w0},height={h0},framerate=60/1 \
+         ! vulkanscale name=scale \
+         ! capsfilter caps=video/x-raw\\(memory:VulkanImage\\),format=NV12,width=1280,height=720 \
+         ! {enc} {enc_caps}! fakesink name=sink sync=false"
+    );
+    let pipeline = gst::parse::launch(&desc)
+        .map_err(|e| format!("parse: {e}"))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| "not a pipeline".to_string())?;
+    let input = pipeline.by_name("in").unwrap();
+    let scale = pipeline.by_name("scale").unwrap();
+    let sink = pipeline.by_name("sink").unwrap();
+    if stale_caps {
+        let first = std::sync::atomic::AtomicBool::new(true);
+        scale.static_pad("sink").unwrap().add_probe(
+            gst::PadProbeType::EVENT_DOWNSTREAM,
+            move |_, info| match &info.data {
+                Some(gst::PadProbeData::Event(e)) if e.type_() == gst::EventType::Caps => {
+                    if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                        gst::PadProbeReturn::Ok
+                    } else {
+                        gst::PadProbeReturn::Drop
+                    }
+                }
+                _ => gst::PadProbeReturn::Ok,
+            },
+        );
+    }
+
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    {
+        let seen = Arc::clone(&seen);
+        scale
+            .static_pad("src")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(b)) = &info.data {
+                    let wh = frame_size(b).unwrap_or((0, 0));
+                    let mut s = seen.lock().unwrap();
+                    s.buffers += 1;
+                    s.since_step += 1;
+                    if s.sizes.last() != Some(&wh) {
+                        eprintln!("  image to the encoder -> {}x{}", wh.0, wh.1);
+                        s.sizes.push(wh);
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+    }
+    {
+        let seen = Arc::clone(&seen);
+        sink.static_pad("sink")
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                seen.lock().unwrap().encoded += 1;
+                gst::PadProbeReturn::Ok
+            });
+    }
+
+    pipeline
+        .set_state(gst::State::Playing)
+        .map_err(|e| format!("set Playing: {e:?}"))?;
+
+    let bus = pipeline.bus().unwrap();
+    let start = Instant::now();
+    let mut step = 0;
+    let mut err: Option<String> = None;
+    let mut first_frame_at: Option<Instant> = None;
+    while start.elapsed() < std::time::Duration::from_secs(30) {
+        if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(100))
+            && let gst::MessageView::Error(e) = msg.view()
+        {
+            err = Some(format!(
+                "{}: {} ({:?})",
+                e.src().map(|s| s.path_string()).unwrap_or_default(),
+                e.error(),
+                e.debug()
+            ));
+            break;
+        }
+        let (n, since) = {
+            let s = seen.lock().unwrap();
+            (s.buffers, s.since_step)
+        };
+        if n > 0 && first_frame_at.is_none() {
+            first_frame_at = Some(Instant::now());
+        }
+        if since >= 60 {
+            step += 1;
+            if step == steps.len() {
+                break;
+            }
+            let (w, h) = steps[step];
+            eprintln!("  input -> {w}x{h} after {n} frames");
+            input.set_property("caps", caps((w, h)));
+            seen.lock().unwrap().since_step = 0;
+        }
+    }
+    let elapsed = first_frame_at
+        .map(|t| t.elapsed().as_secs_f64())
+        .unwrap_or(0.0);
+    let (sizes, buffers, encoded) = {
+        let s = seen.lock().unwrap();
+        (s.sizes.clone(), s.buffers, s.encoded)
+    };
+    let _ = pipeline.set_state(gst::State::Null);
+    if let Some(e) = err {
+        return Err(format!("{e} (sizes so far: {sizes:?})"));
+    }
+    if step < steps.len() {
+        return Err(format!(
+            "stalled at input step {step} after {buffers} frames (sizes: {sizes:?})"
+        ));
+    }
+    let fps = if elapsed > 0.0 {
+        (encoded.saturating_sub(1)) as f64 / elapsed
+    } else {
+        0.0
+    };
+    Ok((sizes, fps, encoded))
+}
+
+fn run_step_for(codec: &str) {
+    init();
+    let Some(node) = render_node_for(&["nvidia", "amdgpu"]) else {
+        skip!("no nvidia or amd render node")
+    };
+    let Some(enc) = vulkan_element(&format!("{codec}enc"), &node) else {
+        skip!("no Vulkan {codec} encoder on {node}");
+    };
+    // `vulkanh265enc`'s src template advertises main-444, which its profile map cannot
+    // open: pin main, as a real encode pipeline does.
+    let enc_caps = if codec == "h265" {
+        "! video/x-h265,profile=main "
+    } else {
+        ""
+    };
+    let (sizes, fps, encoded) = match step_input(&enc, enc_caps, &node, &INPUT_STEPS, false) {
+        Ok(v) => v,
+        // The encoder could not open a video session on this driver: nothing to do with
+        // the scaler (the same pipeline without it fails identically).
+        Err(e) if e.contains("Unable to start vulkan encoder") => {
+            skip!("{enc}: no usable Vulkan video session on this driver: {e}")
+        }
+        Err(e) => panic!("{enc}: {e}"),
+    };
+    eprintln!("{enc}: sizes={sizes:?} encoded={encoded} fps={fps:.1}");
+    assert_eq!(
+        sizes,
+        vec![(1280, 720)],
+        "{enc}: every image must reach the encoder at the output size"
+    );
+    // Not 55+: `cargo test` runs the other GPU tests alongside, and a small iGPU then
+    // encodes ~52 fps while the same test alone holds 60.
+    assert!(
+        fps >= 45.0,
+        "{enc}: expected >= 45 fps encoded at 60 fps input, got {fps:.1}"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan H.264 encode; run via ci/harness.sh gpu"]
+fn h264_input_steps_keep_the_output_size() {
+    run_step_for("h264");
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan H.265 encode; run via ci/harness.sh gpu"]
+fn h265_input_steps_keep_the_output_size() {
+    run_step_for("h265");
+}
+
+#[test]
+#[ignore = "needs a GPU with Vulkan AV1 encode; run via ci/harness.sh gpu"]
+fn av1_input_steps_keep_the_output_size() {
+    run_step_for("av1");
+}
+
+/// Two sequential sessions in one process: a streaming server runs many, so the scaler's
+/// per-session engine and the borrowed device must come apart cleanly at stop().
+#[test]
+#[ignore = "needs a GPU with Vulkan H.264 encode; run via ci/harness.sh gpu"]
+fn two_sessions_in_one_process() {
+    init();
+    let Some(node) = render_node_for(&["nvidia", "amdgpu"]) else {
+        skip!("no nvidia or amd render node")
+    };
+    let Some(enc) = vulkan_element("h264enc", &node) else {
+        skip!("no Vulkan h264 encoder on {node}");
+    };
+    for session in 1..=2 {
+        let (sizes, _, _) = step_input(&enc, "", &node, &INPUT_STEPS, false)
+            .unwrap_or_else(|e| panic!("session {session}: {e}"));
+        assert_eq!(sizes, vec![(1280, 720)], "session {session}");
+    }
+}
+
+/// The producer changes size with no caps event reaching the scaler, starting from the
+/// output size. Each image must still reach the encoder at the output size: a smaller one
+/// handed on unchecked is an encoder read past its end (an MMU fault on NVIDIA).
+#[test]
+#[ignore = "needs a GPU with Vulkan H.264 encode; run via ci/harness.sh gpu"]
+fn sizes_follow_the_buffers_not_the_caps() {
+    init();
+    let Some(node) = render_node_for(&["nvidia", "amdgpu"]) else {
+        skip!("no nvidia or amd render node")
+    };
+    let Some(enc) = vulkan_element("h264enc", &node) else {
+        skip!("no Vulkan h264 encoder on {node}");
+    };
+    let steps = [(1280, 720), (960, 540), (1920, 1080), (1280, 720)];
+    let (sizes, _, _) =
+        step_input(&enc, "", &node, &steps, true).unwrap_or_else(|e| panic!("{enc}: {e}"));
+    assert_eq!(
+        sizes,
+        vec![(1280, 720)],
+        "{enc}: every image at the output size"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU with a Vulkan h264 encoder; run via ci/harness.sh gpu"]
+fn equal_size_costs_no_gpu_work() {
+    init();
+    let Some(node) = render_node_for(&["nvidia", "amdgpu"]) else {
+        skip!("no nvidia or amd render node")
+    };
+    let Some(enc) = vulkan_element("h264enc", &node) else {
+        skip!("no Vulkan h264 encoder on {node}");
+    };
+    let desc = format!(
+        "waylanddisplaysrc render-node={node} vulkan=true num-buffers=30 \
+         ! video/x-raw(memory:VulkanImage),format=NV12,width=1280,height=720,framerate=60/1 \
+         ! vulkanscale name=scale \
+         ! capsfilter caps=video/x-raw\\(memory:VulkanImage\\),format=NV12,width=1280,height=720 \
+         ! {enc} ! h264parse ! fakesink sync=false"
+    );
+    let pipeline = gst::parse::launch(&desc)
+        .expect("parse")
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    let scale = pipeline.by_name("scale").unwrap();
+    // The first memory of every buffer on each side of the scaler: equal means the producer's
+    // image went on as is.
+    let mems = |pad: &str| {
+        let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let s = Arc::clone(&seen);
+        scale
+            .static_pad(pad)
+            .unwrap()
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(gst::PadProbeData::Buffer(b)) = &info.data {
+                    s.lock().unwrap().push(b.peek_memory(0).as_ptr() as usize);
+                }
+                gst::PadProbeReturn::Ok
+            });
+        seen
+    };
+    let (before, after) = (mems("sink"), mems("src"));
+    pipeline.set_state(gst::State::Playing).expect("playing");
+    let bus = pipeline.bus().unwrap();
+    let mut eos = false;
+    for msg in bus.iter_timed(gst::ClockTime::from_seconds(30)) {
+        match msg.view() {
+            gst::MessageView::Eos(..) => {
+                eos = true;
+                break;
+            }
+            gst::MessageView::Error(e) => {
+                let _ = pipeline.set_state(gst::State::Null);
+                panic!("{}: {:?}", e.error(), e.debug());
+            }
+            _ => {}
+        }
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    assert!(eos, "pipeline did not reach EOS");
+    let (before, after) = (before.lock().unwrap(), after.lock().unwrap());
+    assert!(!after.is_empty(), "no buffers left the scaler");
+    assert_eq!(
+        *before, *after,
+        "at equal size the producer's images must reach the encoder unscaled"
+    );
+}
+
+/// A scaled frame leaves with the PTS, DTS and duration it came in with. `prepare_output_buffer`
+/// is overridden, so GstBaseTransform copies no metadata: without the explicit stamp the
+/// frames carry no PTS, the RTP timestamps stop advancing and a browser drops the stream's
+/// frames as duplicates. The compositor sets no DTS or duration, so a probe on
+/// the scaler's sink gives every input frame a known one, and each setter in the element
+/// then has to be what carries it across.
+#[test]
+#[ignore = "needs a GPU with a Vulkan h264 encoder; run via ci/harness.sh gpu"]
+fn scaled_buffers_keep_the_input_timestamps() {
+    const FRAMES: usize = 30;
+    const DURATION: gst::ClockTime = gst::ClockTime::from_nseconds(16_666_667);
+    type Stamp = (
+        Option<gst::ClockTime>,
+        Option<gst::ClockTime>,
+        Option<gst::ClockTime>,
+    );
+    init();
+    let Some(node) = render_node_for(&["nvidia", "amdgpu"]) else {
+        skip!("no nvidia or amd render node")
+    };
+    let Some(enc) = vulkan_element("h264enc", &node) else {
+        skip!("no Vulkan h264 encoder on {node}")
+    };
+    let desc = format!(
+        "waylanddisplaysrc render-node={node} vulkan=true num-buffers={FRAMES} \
+         ! video/x-raw(memory:VulkanImage),format=NV12,width=1920,height=1080,framerate=60/1 \
+         ! vulkanscale name=scale \
+         ! capsfilter caps=video/x-raw\\(memory:VulkanImage\\),format=NV12,width=1280,height=720 \
+         ! {enc} ! h264parse ! fakesink sync=false"
+    );
+    let pipeline = gst::parse::launch(&desc)
+        .expect("parse")
+        .downcast::<gst::Pipeline>()
+        .unwrap();
+    let scale = pipeline.by_name("scale").unwrap();
+    let before = Arc::new(Mutex::new(Vec::<Stamp>::new()));
+    let after = Arc::new(Mutex::new(Vec::<Stamp>::new()));
+    let seen = Arc::clone(&before);
+    scale
+        .static_pad("sink")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(gst::PadProbeData::Buffer(b)) = &mut info.data {
+                let b = b.make_mut();
+                b.set_dts(b.pts());
+                b.set_duration(DURATION);
+                seen.lock().unwrap().push((b.pts(), b.dts(), b.duration()));
+            }
+            gst::PadProbeReturn::Ok
+        });
+    let seen = Arc::clone(&after);
+    scale
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(gst::PadProbeData::Buffer(b)) = &info.data {
+                seen.lock().unwrap().push((b.pts(), b.dts(), b.duration()));
+            }
+            gst::PadProbeReturn::Ok
+        });
+    pipeline.set_state(gst::State::Playing).expect("playing");
+    let bus = pipeline.bus().unwrap();
+    let mut eos = false;
+    for msg in bus.iter_timed(gst::ClockTime::from_seconds(30)) {
+        match msg.view() {
+            gst::MessageView::Eos(..) => {
+                eos = true;
+                break;
+            }
+            gst::MessageView::Error(e) => {
+                let _ = pipeline.set_state(gst::State::Null);
+                panic!("{}: {:?}", e.error(), e.debug());
+            }
+            _ => {}
+        }
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    let (before, after) = (before.lock().unwrap(), after.lock().unwrap());
+    assert!(eos, "pipeline did not reach EOS");
+    assert_eq!(before.len(), FRAMES, "the source must deliver every frame");
+    assert_eq!(after.len(), FRAMES, "every frame must leave the scaler");
+    assert_eq!(
+        *before, *after,
+        "the scaled buffers must carry the input's PTS, DTS and duration"
+    );
+    assert!(
+        after
+            .iter()
+            .all(|(pts, dts, dur)| pts.is_some() && dts.is_some() && *dur == Some(DURATION)),
+        "a scaled buffer lost its PTS, DTS or duration: {after:?}"
+    );
+    assert!(
+        after.windows(2).all(|w| w[0].0 < w[1].0),
+        "PTS must strictly increase across the scaled frames: {after:?}"
+    );
+}

@@ -168,7 +168,7 @@ phase_detect() {
   if command -v gst-inspect-1.0 >/dev/null; then
     echo "  encoders        :"
     local e
-    for e in vah265enc vah265lpenc nvh265enc vulkanh265enc vulkanh264enc; do
+    for e in vah265enc vah265lpenc nvh265enc vulkanh265enc vulkanh264enc vulkanav1enc vulkanscale dmabuftocuda; do
       gst-inspect-1.0 "$e" >/dev/null 2>&1 && echo "      $e"
     done
   fi
