@@ -22,7 +22,9 @@ use gst_base::subclass::prelude::*;
 use std::sync::Mutex;
 use waylanddisplaycore::utils::video_info::EncodeTarget;
 use waylanddisplaycore::utils::vulkan_nv12::PixFmt;
-use waylanddisplaycore::utils::vulkan_scale::{ScaleOutput, VulkanScaler, frame_size};
+use waylanddisplaycore::utils::vulkan_scale::{
+    ScaleOutput, VulkanScaler, expected_vk_format, frame_format, frame_size,
+};
 use waylanddisplaycore::utils::vulkan_share::{self, VulkanShare};
 
 /// Output ring depth. The floor is the encoder's reference depth plus one in-flight
@@ -299,8 +301,13 @@ impl BaseTransformImpl for VulkanScale {
             let mut st = self.state.lock().unwrap();
             // The engine depends on the output size only: keep it across an input change,
             // drop it (its output ring and descriptor sets) when the output size changes.
-            if st.out_info.as_ref().map(|i| (i.width(), i.height()))
-                != Some((out_info.width(), out_info.height()))
+            // The format is part of the condition too: a same-size NV12 -> P010 change
+            // (an HDR toggle) must not reuse an NV12 scaler on P010 frames.
+            if st
+                .out_info
+                .as_ref()
+                .map(|i| (i.width(), i.height(), i.format()))
+                != Some((out_info.width(), out_info.height(), out_info.format()))
             {
                 st.scaler = None;
             }
@@ -347,14 +354,20 @@ impl BaseTransformImpl for VulkanScale {
         // A frame already at the output size goes on unscaled. A header copy, because
         // BaseTransform takes the input buffer itself only in passthrough; the parent meta
         // keeps the producer's slot held while the encoder reads it, as for our own output.
-        let out_size = self
+        // The frame's format must match too: like the size, it is read off the image and
+        // not trusted from the caps, so a same-size frame in the wrong format cannot reach
+        // the encoder as if it were the negotiated one.
+        let out_geom = self
             .state
             .lock()
             .unwrap()
             .out_info
             .as_ref()
-            .map(|i| (i.width(), i.height()));
-        if out_size.is_some() && frame_size(&inbuf) == out_size {
+            .map(|i| ((i.width(), i.height()), i.format()));
+        if let Some(((ow, oh), ofmt)) = out_geom
+            && frame_size(&inbuf) == Some((ow, oh))
+            && frame_format(&inbuf) == expected_vk_format(ofmt)
+        {
             let mut out = inbuf.copy();
             gst::ParentBufferMeta::add(out.get_mut().unwrap(), &inbuf);
             return Ok(gst_base::subclass::base_transform::PrepareOutputBufferSuccess::Buffer(out));

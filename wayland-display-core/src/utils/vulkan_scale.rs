@@ -726,6 +726,36 @@ pub fn frame_size(buf: &gst::BufferRef) -> Option<(u32, u32)> {
     }
 }
 
+/// The VkFormat a `memory:VulkanImage` frame's memory was allocated with, read off its
+/// first image. Together with `frame_size` this lets a caller check a frame against the
+/// negotiated caps before handing it downstream unscaled. None when the buffer does not
+/// carry a Vulkan image.
+pub fn frame_format(buf: &gst::BufferRef) -> Option<u32> {
+    if buf.n_memory() == 0 {
+        return None;
+    }
+    let mem = buf.peek_memory(0).as_ptr() as *mut gst::ffi::GstMemory;
+    unsafe {
+        if gstreamer_vulkan_sys::gst_is_vulkan_image_memory(mem) == 0 {
+            return None;
+        }
+        Some(wayland_display_vk_image_format(mem))
+    }
+}
+
+/// The multiplanar VkFormat `vulkanscale` produces for a GStreamer video format: the
+/// output ring is allocated with it, and only a frame in this format may pass through
+/// unscaled. None for formats the element does not support.
+pub fn expected_vk_format(format: gst_video::VideoFormat) -> Option<u32> {
+    match format {
+        gst_video::VideoFormat::Nv12 => Some(vk::Format::G8_B8R8_2PLANE_420_UNORM.as_raw() as u32),
+        gst_video::VideoFormat::P01010le => {
+            Some(vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16.as_raw() as u32)
+        }
+        _ => None,
+    }
+}
+
 impl Drop for VulkanScaler {
     fn drop(&mut self) {
         unsafe {

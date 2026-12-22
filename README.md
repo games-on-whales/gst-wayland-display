@@ -158,6 +158,15 @@ on whatever minimum the chosen encoder advertises, which is codec-specific: `vul
 from 128x128 and `vulkanh265enc` from 130x128 on this driver. Both produce a valid stream, just not
 at the size you probably wanted.
 
+### Scaling on the Vulkan path
+
+`vulkanscale` resizes `memory:VulkanImage` NV12/P010 frames on the GPU, so several clients can
+encode at different resolutions from one source (Wolf co-op). Insert it between the capsfilter and
+the encoder: `interpipesrc ! capsfilter ! vulkanscale ! vulkanh264enc`. It is registered with
+`Rank::NONE`, so it is never auto-plugged; you must add it to the pipeline yourself. A frame whose
+size and format already match the output caps passes through with no GPU work. The scale is a
+plain stretch: a mismatched aspect ratio is not letterboxed.
+
 ## HDR output
 
 HDR is delivered as a 10-bit **P010** stream tagged BT.2100 (BT.2020 primaries, SMPTE 2084 PQ

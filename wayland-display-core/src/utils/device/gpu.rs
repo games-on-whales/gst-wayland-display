@@ -47,11 +47,29 @@ pub fn get_gpu_device(path: &str) -> Result<GPUDevice, Box<dyn Error>> {
     let device_id = fs::read_to_string(format!("/sys/class/drm/{}/device/device", card))?;
     let device_id = device_id.trim_start_matches("0x").trim_end_matches('\n');
 
-    // Look up in hwdata PCI database
-    let device_name = match fs::read_to_string("/usr/share/hwdata/pci.ids") {
-        Ok(pci_ids) => parse_pci_ids(&pci_ids, vendor_str, device_id).unwrap_or("".to_owned()),
-        Err(e) => {
-            tracing::warn!("Failed to read /usr/share/hwdata/pci.ids: {}", e);
+    // Look up in hwdata PCI database. $HWDATA_PCI_IDS overrides the search, then the
+    // usual distro locations are tried: hwdata's path on Fedora/Arch (also used by the
+    // devcontainer), the Debian/Ubuntu layout, and NixOS (where /usr/share does not
+    // exist and the file lives in the current system profile).
+    let pci_ids_paths: Vec<String> =
+        std::iter::once(std::env::var("HWDATA_PCI_IDS").unwrap_or_default())
+            .filter(|p| !p.is_empty())
+            .chain([
+                "/usr/share/hwdata/pci.ids".to_owned(),
+                "/usr/share/misc/pci.ids".to_owned(),
+                "/run/current-system/sw/share/hwdata/pci.ids".to_owned(),
+            ])
+            .collect();
+    let device_name = match pci_ids_paths
+        .iter()
+        .find_map(|p| fs::read_to_string(p).ok())
+    {
+        Some(pci_ids) => parse_pci_ids(&pci_ids, vendor_str, device_id).unwrap_or("".to_owned()),
+        None => {
+            tracing::warn!(
+                "Failed to read a PCI ids database, tried: {:?}",
+                pci_ids_paths
+            );
             "".to_owned()
         }
     };
