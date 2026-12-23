@@ -4,7 +4,7 @@ use smithay::{
         find_popup_root_surface, get_popup_toplevel_coords,
     },
     input::{Seat, pointer::Focus},
-    reexports::wayland_server::protocol::wl_seat::WlSeat,
+    reexports::wayland_server::protocol::{wl_output::WlOutput, wl_seat::WlSeat},
     utils::Serial,
     wayland::{
         seat::WaylandFocus,
@@ -24,6 +24,21 @@ impl XdgShellHandler for State {
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let window = Window::new_wayland_window(surface);
         self.pending_windows.push(window);
+    }
+
+    // Smithay answers both requests with send_configure(). Before the
+    // initial commit this would send an unsized configure and skip the
+    // output-sized one in CompositorHandler::commit.
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        if surface.is_initial_configure_sent() {
+            surface.send_configure();
+        }
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
