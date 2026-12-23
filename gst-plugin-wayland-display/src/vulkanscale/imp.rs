@@ -1,4 +1,5 @@
-//! `vulkanscale`: change the size of a `memory:VulkanImage` NV12/P010 frame on the GPU.
+//! `vulkanscale`: change the size of a `memory:VulkanImage` NV12/P010 frame on the GPU, and
+//! turn NV12 into P010 for a 10-bit encoder.
 //!
 //! The element exists so a Vulkan encode path can carry a **mutable capsfilter** the way
 //! the CUDA (`cudaconvertscale`), VA (`vapostproc`) and software (`videoscale`) paths
@@ -11,9 +12,13 @@
 //! resizes pays nothing on the GPU.
 //!
 //! Caps behave like `videoscale`: width/height are free on the other side, everything else
-//! (format, framerate, colorimetry, interlace mode) passes through, and fixation prefers
-//! the size that is already fixed on the originating pad. Aspect ratio is the caller's
-//! problem: a mismatched aspect is a plain stretch, not a letterbox.
+//! (framerate, colorimetry, interlace mode) passes through, and fixation prefers the size
+//! and format already fixed on the originating pad. Aspect ratio is the caller's problem: a
+//! mismatched aspect is a plain stretch, not a letterbox.
+//!
+//! The one format change is NV12 in, P010_10LE out: a Main-10 session can then show an 8-bit
+//! producer. The levels are rescaled and the colorimetry stays the input's, so SDR stays
+//! SDR. P010 to NV12 is refused, and so is NV12 tagged PQ, which 8 bits cannot carry.
 
 use gst::glib;
 use gst::subclass::prelude::*;
@@ -117,10 +122,52 @@ pub(crate) fn free_size(caps: &gst::Caps) -> gst::Caps {
     out
 }
 
-/// Fixate `other` towards the size already fixed in `caps` (falling back to whatever the
-/// range allows). Pure — the second half of the GPU-free negotiation seam.
+/// `memory:VulkanImage` caps that pin the format and nothing else.
+fn format_caps(format: &str) -> gst::Caps {
+    gst::Caps::builder("video/x-raw")
+        .features(["memory:VulkanImage"])
+        .field("format", format)
+        .build()
+}
+
+fn is_pq(s: &gst::StructureRef) -> bool {
+    s.get::<&str>("colorimetry")
+        .ok()
+        .and_then(|c| c.parse::<gst_video::VideoColorimetry>().ok())
+        .is_some_and(|c| c.transfer() == gst_video::VideoTransferFunction::Smpte2084)
+}
+
+/// What the other side of a pad with `caps` may be: any size in the same format, then the
+/// same caps across the NV12 -> P010_10LE conversion. Pure, like [`free_size`].
+pub(crate) fn other_side(direction: gst::PadDirection, caps: &gst::Caps) -> gst::Caps {
+    let mut out = free_size(caps);
+    let (from, to) = match direction {
+        gst::PadDirection::Sink => ("NV12", "P010_10LE"),
+        _ => ("P010_10LE", "NV12"),
+    };
+    // Normalized, so a colorimetry list loses its PQ entries only.
+    let mut convertible = out.intersect(&format_caps(from));
+    convertible.normalize();
+    for (s, f) in convertible.iter_with_features().filter(|(s, _)| !is_pq(s)) {
+        let mut s = s.to_owned();
+        s.set("format", to);
+        out.merge_structure_full(s, Some(f.to_owned()));
+    }
+    out
+}
+
+/// Fixate `other` towards the size and format already fixed in `caps` (falling back to
+/// whatever `other` allows). Pure — the second half of the GPU-free negotiation seam.
 pub(crate) fn fixate_prefer(caps: &gst::Caps, other: gst::Caps) -> gst::Caps {
     let mut other = other;
+    // Convert only when the peer cannot take the input's format, whatever order it lists
+    // the formats in.
+    if let Some(format) = caps.structure(0).and_then(|s| s.get::<&str>("format").ok()) {
+        let same = other.intersect(&format_caps(format));
+        if !same.is_empty() {
+            other = same;
+        }
+    }
     other.truncate();
     if let (Some(w), Some(h)) = (
         caps.structure(0).and_then(|s| s.get::<i32>("width").ok()),
@@ -217,7 +264,7 @@ impl ElementImpl for VulkanScale {
             gst::subclass::ElementMetadata::new(
                 "Vulkan Scale",
                 "Filter/Converter/Video/Scaler",
-                "Scales memory:VulkanImage NV12/P010 frames on the GPU",
+                "Scales memory:VulkanImage NV12/P010 frames and converts NV12 to P010 on the GPU",
                 "Victoria Brekenfeld <wayland@drakulix.de>, ABeltramo <https://github.com/ABeltramo>",
             )
         }))
@@ -263,14 +310,23 @@ impl BaseTransformImpl for VulkanScale {
 
     fn transform_caps(
         &self,
-        _direction: gst::PadDirection,
+        direction: gst::PadDirection,
         caps: &gst::Caps,
         filter: Option<&gst::Caps>,
     ) -> Option<gst::Caps> {
-        let out = free_size(caps);
-        Some(match filter {
-            Some(f) => f.intersect_with_mode(&out, gst::CapsIntersectMode::First),
-            None => out,
+        let Some(filter) = filter else {
+            return Some(other_side(direction, caps));
+        };
+        let filtered =
+            |caps: gst::Caps| filter.intersect_with_mode(&caps, gst::CapsIntersectMode::First);
+        // Offer a conversion only when the filter leaves nothing in the format of `caps`. To
+        // list it last is not enough: a capsfilter sorts by the filter, so a source with NV12
+        // first would send a P010 encoder converted SDR instead of its own HDR.
+        let same_format = filtered(free_size(caps));
+        Some(if same_format.is_empty() {
+            filtered(other_side(direction, caps))
+        } else {
+            same_format
         })
     }
 
@@ -288,7 +344,9 @@ impl BaseTransformImpl for VulkanScale {
             .map_err(|_| gst::loggable_error!(CAT, "invalid sink caps {incaps}"))?;
         let out_info = gst_video::VideoInfo::from_caps(outcaps)
             .map_err(|_| gst::loggable_error!(CAT, "invalid src caps {outcaps}"))?;
-        if in_info.format() != out_info.format() {
+        let nv12_to_p010 = in_info.format() == gst_video::VideoFormat::Nv12
+            && out_info.format() == gst_video::VideoFormat::P01010le;
+        if in_info.format() != out_info.format() && !nv12_to_p010 {
             return Err(gst::loggable_error!(
                 CAT,
                 "format conversion is not supported ({:?} -> {:?})",
@@ -316,9 +374,10 @@ impl BaseTransformImpl for VulkanScale {
         gst::info!(
             CAT,
             imp = self,
-            "{}x{} -> {}x{} {:?}{}",
+            "{}x{} {:?} -> {}x{} {:?}{}",
             in_info.width(),
             in_info.height(),
+            in_info.format(),
             out_info.width(),
             out_info.height(),
             out_info.format(),
@@ -522,5 +581,72 @@ mod tests {
         let s = fixed.structure(0).unwrap();
         assert_eq!(s.get::<i32>("width").unwrap(), 1280);
         assert_eq!(s.get::<i32>("height").unwrap(), 720);
+    }
+
+    fn formats(caps: &gst::Caps) -> Vec<String> {
+        caps.iter()
+            .map(|s| s.get::<String>("format").unwrap())
+            .collect()
+    }
+
+    fn with_format(format: &str, colorimetry: &str) -> gst::Caps {
+        let mut caps = vk_caps(1920, 1080);
+        let s = caps.make_mut().structure_mut(0).unwrap();
+        s.set("format", format);
+        s.set("colorimetry", colorimetry);
+        caps
+    }
+
+    #[test]
+    fn nv12_input_may_leave_as_p010_with_its_own_colorimetry() {
+        gst::init().unwrap();
+        let out = other_side(gst::PadDirection::Sink, &with_format("NV12", "bt709"));
+        assert_eq!(formats(&out), ["NV12", "P010_10LE"], "{out}");
+        for s in out.iter() {
+            assert_eq!(s.get::<&str>("colorimetry").unwrap(), "bt709", "{out}");
+        }
+    }
+
+    #[test]
+    fn p010_output_accepts_nv12_and_not_the_reverse() {
+        gst::init().unwrap();
+        let p010 = with_format("P010_10LE", "bt709");
+        let nv12 = with_format("NV12", "bt709");
+        let sink = other_side(gst::PadDirection::Src, &p010);
+        assert_eq!(formats(&sink), ["P010_10LE", "NV12"], "{sink}");
+        let sink = other_side(gst::PadDirection::Src, &nv12);
+        assert_eq!(formats(&sink), ["NV12"], "{sink}");
+        let src = other_side(gst::PadDirection::Sink, &p010);
+        assert_eq!(formats(&src), ["P010_10LE"], "{src}");
+    }
+
+    #[test]
+    fn nv12_is_never_offered_as_pq() {
+        gst::init().unwrap();
+        let src = other_side(gst::PadDirection::Sink, &with_format("NV12", "bt2100-pq"));
+        assert_eq!(formats(&src), ["NV12"], "{src}");
+        let mut p010 = with_format("P010_10LE", "bt2100-pq");
+        let sink = other_side(gst::PadDirection::Src, &p010);
+        assert_eq!(formats(&sink), ["P010_10LE"], "{sink}");
+        // A list loses its PQ entry only.
+        p010.make_mut()
+            .structure_mut(0)
+            .unwrap()
+            .set("colorimetry", gst::List::new(["bt2100-pq", "bt709"]));
+        let sink = other_side(gst::PadDirection::Src, &p010);
+        assert_eq!(formats(&sink), ["P010_10LE", "NV12"], "{sink}");
+        let nv12 = sink.structure(1).unwrap();
+        assert_eq!(nv12.get::<&str>("colorimetry").unwrap(), "bt709", "{sink}");
+    }
+
+    #[test]
+    fn fixate_keeps_the_input_format_unless_the_peer_refuses_it() {
+        gst::init().unwrap();
+        let sink = with_format("NV12", "bt709");
+        let mut other = with_format("P010_10LE", "bt709");
+        other.merge(sink.clone());
+        assert_eq!(formats(&fixate_prefer(&sink, other)), ["NV12"]);
+        let only_p010 = with_format("P010_10LE", "bt709");
+        assert_eq!(formats(&fixate_prefer(&sink, only_p010)), ["P010_10LE"]);
     }
 }

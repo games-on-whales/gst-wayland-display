@@ -167,6 +167,10 @@ the encoder: `interpipesrc ! capsfilter ! vulkanscale ! vulkanh264enc`. It is re
 size and format already match the output caps passes through with no GPU work. The scale is a
 plain stretch: a mismatched aspect ratio is not letterboxed.
 
+When downstream takes only P010, `vulkanscale` also converts NV12 input to P010, so a Main-10
+session can show an 8-bit source. The colorimetry stays the input's: the result is SDR in 10 bits,
+not HDR. P010 to NV12 is not supported, and NV12 tagged PQ is refused.
+
 ## HDR output
 
 HDR is delivered as a 10-bit **P010** stream tagged BT.2100 (BT.2020 primaries, SMPTE 2084 PQ
