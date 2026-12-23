@@ -135,3 +135,14 @@ wayland_display_vk_image_flags (GstMemory *memory)
   g_return_val_if_fail (gst_is_vulkan_image_memory (memory), 0);
   return (guint32) ((GstVulkanImageMemory *) memory)->create_info.flags;
 }
+
+/* The timeline semaphore the last writer of a GstVulkanImageMemory signals, and the value
+ * it signals. NULL when the memory has none, as on our own encode-src images, whose writes
+ * are waited on the CPU. */
+VkSemaphore
+wayland_display_vk_image_semaphore (GstMemory *memory, guint64 *value)
+{
+  g_return_val_if_fail (gst_is_vulkan_image_memory (memory), VK_NULL_HANDLE);
+  *value = ((GstVulkanImageMemory *) memory)->barrier.parent.semaphore_value;
+  return ((GstVulkanImageMemory *) memory)->barrier.parent.semaphore;
+}

@@ -17,9 +17,12 @@
 //! outside this element.
 
 use gst::prelude::*;
+use gst_video::prelude::*;
 use std::sync::{Arc, Mutex, Once};
 use std::time::Instant;
+use waylanddisplaycore::utils::vulkan_nv12::render_node_minor;
 use waylanddisplaycore::utils::vulkan_scale::frame_size;
+use waylanddisplaycore::utils::vulkan_share::VulkanShare;
 
 static INIT: Once = Once::new();
 
@@ -181,6 +184,210 @@ fn src_caps_query_honours_a_downstream_filter() {
     let s = caps.structure(0).expect("a structure");
     assert_eq!(s.get::<i32>("width").unwrap(), 1280, "{caps}");
     assert_eq!(s.get::<i32>("height").unwrap(), 720, "{caps}");
+}
+
+// ── GPU-gated: P010 levels ───────────────────────────────────────────────────
+
+/// Eight vertical patches as (Y, Cb, Cr) 8-bit codes: both ends of the range, and black,
+/// white and neutral chroma of the limited range.
+const PATCHES: [(u8, u8, u8); 8] = [
+    (0, 0, 255),
+    (16, 16, 240),
+    (64, 90, 128),
+    (128, 128, 128),
+    (180, 128, 54),
+    (235, 240, 16),
+    (254, 1, 200),
+    (255, 255, 0),
+];
+
+/// Fill a P010 system-memory frame with [`PATCHES`].
+fn paint(buf: &mut gst::BufferRef, info: &gst_video::VideoInfo) {
+    let mut frame = gst_video::VideoFrameRef::from_buffer_ref_writable(buf, info).unwrap();
+    let w = info.width() as usize;
+    for plane in 0..2 {
+        let stride = frame.plane_stride()[plane as usize] as usize;
+        for row in frame.plane_data_mut(plane).unwrap().chunks_mut(stride) {
+            for x in 0..w {
+                let (y, cb, cr) = PATCHES[x * 8 / w];
+                let code = match (plane, x % 2) {
+                    (0, _) => y,
+                    (_, 0) => cb,
+                    _ => cr,
+                };
+                let word = (u16::from(code) * 4) << 6;
+                row[2 * x..2 * x + 2].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// The largest distance, in 10-bit codes, between a P010 frame and [`PATCHES`] times four.
+/// Samples closer than `margin` to a patch edge are left out: a scaled edge is a blend. Every
+/// ninth row, which is plenty for vertical patches.
+fn worst_error(buf: &gst::BufferRef, info: &gst_video::VideoInfo, margin: usize) -> i32 {
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buf, info).unwrap();
+    let (w, h) = (info.width() as usize, info.height() as usize);
+    let patch = w / 8;
+    let mut worst = 0;
+    for plane in 0..2 {
+        let stride = frame.plane_stride()[plane as usize] as usize;
+        let rows = if plane == 0 { h } else { h / 2 };
+        let data = frame.plane_data(plane).unwrap();
+        for row in data.chunks(stride).take(rows).step_by(9) {
+            for x in (0..w).filter(|x| (margin..patch - margin).contains(&(x % patch))) {
+                let (y, cb, cr) = PATCHES[x / patch];
+                let code = match (plane, x % 2) {
+                    (0, _) => y,
+                    (_, 0) => cb,
+                    _ => cr,
+                };
+                let got = u16::from_le_bytes([row[2 * x], row[2 * x + 1]]) >> 6;
+                worst = worst.max((i32::from(got) - 4 * i32::from(code)).abs());
+            }
+        }
+    }
+    worst
+}
+
+/// Put every Vulkan element of `pipeline` on the device `waylanddisplaysrc` makes for `node`:
+/// the one `vulkanupload` opens by itself lacks the extensions `vulkanscale` asks for.
+/// `vulkanupload` and `vulkandownload` take a device only as the answer to a context query,
+/// not from `set_context`. Left alone they share a second device, and nothing then orders an
+/// upload before the scaler that reads it. So the `sink` element answers their query.
+fn share_device(pipeline: &gst::Pipeline, node: &str) {
+    use gstreamer_vulkan::prelude::*;
+    let device = VulkanShare::new()
+        .ensure_owned_device(render_node_minor(node))
+        .expect("a Vulkan device");
+    let instance = device.instance().expect("the device's instance");
+    // Not upcast: GStreamer looks the field up by its exact type.
+    let share = |name: &str, object: gst::glib::SendValue| {
+        let mut context = gst::Context::new(name, true);
+        context.make_mut().structure_mut().set_value(name, object);
+        pipeline.set_context(&context);
+        context
+    };
+    share("gst.vulkan.instance", instance.to_send_value());
+    let context = share("gst.vulkan.device", device.to_send_value());
+    let sink = pipeline
+        .by_name("sink")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap();
+    sink.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, move |_, info| {
+        if let Some(query) = info.query_mut()
+            && let gst::QueryViewMut::Context(q) = query.view_mut()
+            && q.context_type() == "gst.vulkan.device"
+        {
+            q.set_context(&context);
+            return gst::PadProbeReturn::Handled;
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
+
+/// Upload [`PATCHES`] in each format and size of `inputs` in turn, ten frames each, and read
+/// back what `vulkanscale` makes of them at `to` as P010. The first scaler only turns the
+/// upload's image-per-plane frames into the single multiplanar images the real producer
+/// sends, at the size of the first input. Returns the frames read back and their worst error.
+fn p010_levels(node: &str, inputs: &[(&str, i32, i32)], to: (i32, i32)) -> (usize, i32) {
+    let caps = |(format, w, h): (&str, i32, i32)| {
+        format!("video/x-raw,format={format},width={w},height={h},framerate=60/1,colorimetry=bt709")
+    };
+    let pipeline = gst::parse::launch(&format!(
+        "videotestsrc name=src is-live=true ! capsfilter name=in caps={} ! vulkanupload \
+         ! vulkanscale ! video/x-raw(memory:VulkanImage),width={},height={} \
+         ! vulkanscale \
+         ! video/x-raw(memory:VulkanImage),format=P010_10LE,width={},height={},colorimetry=bt709 \
+         ! vulkandownload ! fakesink name=sink",
+        caps(inputs[0]),
+        inputs[0].1,
+        inputs[0].2,
+        to.0,
+        to.1
+    ))
+    .expect("parse")
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    share_device(&pipeline, node);
+    let input = pipeline.by_name("in").unwrap();
+    let painted = Arc::new(Mutex::new(0));
+    let count = Arc::clone(&painted);
+    input
+        .static_pad("src")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let Some(gst::PadProbeData::Buffer(b)) = &mut info.data {
+                let caps = pad.current_caps().unwrap();
+                paint(
+                    b.make_mut(),
+                    &gst_video::VideoInfo::from_caps(&caps).unwrap(),
+                );
+                *count.lock().unwrap() += 1;
+            }
+            gst::PadProbeReturn::Ok
+        });
+    let scaled = inputs.iter().any(|&(_, w, h)| (w, h) != to);
+    let margin = if scaled { 8 } else { 0 };
+    let errors = Arc::new(Mutex::new(Vec::<i32>::new()));
+    let seen = Arc::clone(&errors);
+    pipeline
+        .by_name("sink")
+        .unwrap()
+        .static_pad("sink")
+        .unwrap()
+        .add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+            if let Some(gst::PadProbeData::Buffer(b)) = &info.data {
+                let caps = pad.current_caps().unwrap();
+                let info = gst_video::VideoInfo::from_caps(&caps).unwrap();
+                assert_eq!(info.format(), gst_video::VideoFormat::P01010le);
+                seen.lock().unwrap().push(worst_error(b, &info, margin));
+            }
+            gst::PadProbeReturn::Ok
+        });
+    pipeline.set_state(gst::State::Playing).expect("playing");
+    let bus = pipeline.bus().unwrap();
+    for (i, step) in inputs.iter().enumerate() {
+        if i > 0 {
+            input.set_property("caps", caps(*step).parse::<gst::Caps>().unwrap());
+        }
+        *painted.lock().unwrap() = 0;
+        let start = Instant::now();
+        while *painted.lock().unwrap() < 10 {
+            if let Some(msg) = bus.timed_pop(gst::ClockTime::from_mseconds(20))
+                && let gst::MessageView::Error(e) = msg.view()
+            {
+                let _ = pipeline.set_state(gst::State::Null);
+                panic!("{step:?}: {}: {:?}", e.error(), e.debug());
+            }
+            assert!(start.elapsed().as_secs() < 30, "{step:?}: stalled");
+        }
+    }
+    let _ = pipeline.set_state(gst::State::Null);
+    let errors = errors.lock().unwrap();
+    eprintln!("{inputs:?} -> {to:?}: worst error per frame {errors:?}");
+    let worst = *errors.iter().max().expect("no frame came back");
+    (errors.len(), worst)
+}
+
+/// `vulkanupload` hands a frame on while the GPU may still be writing it. The first frame
+/// after a size change is in an image that holds no earlier picture, so a scaler that does not
+/// wait for the upload reads zeros there.
+#[test]
+#[ignore = "needs a GPU with Vulkan H.265 encode; run via ci/harness.sh gpu"]
+fn an_uploaded_frame_is_complete_before_it_is_scaled() {
+    init();
+    let Some(node) = render_node_for(&["nvidia", "amdgpu"]) else {
+        skip!("no nvidia or amd render node")
+    };
+    if vulkan_element("h265enc", &node).is_none() {
+        skip!("no Vulkan h265 encoder on {node}");
+    }
+    let inputs = [(1280, 720), (960, 540), (1280, 720)].map(|(w, h)| ("P010_10LE", w, h));
+    let (frames, worst) = p010_levels(&node, &inputs, (1280, 720));
+    assert!(frames >= 25, "only {frames} frames came through");
+    assert!(worst <= 1, "off by {worst} codes");
 }
 
 // ── GPU-gated: the producer changes size under a fixed-size encoder ──────────

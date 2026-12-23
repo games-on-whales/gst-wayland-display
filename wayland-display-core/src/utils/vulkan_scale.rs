@@ -20,6 +20,9 @@
 //! implicit dma-buf fences, so — exactly as in the producer — the CPU wait *is* the
 //! ordering primitive between our dispatch and the encoder's submission. A slot is never
 //! recycled while the encoder still holds a reference to its buffer (`get_mut` gate).
+//! On the input side, `waylanddisplaysrc` has waited its own fence before it pushes a frame,
+//! but `vulkanupload` and other GStreamer elements push one the GPU may still be writing:
+//! our submit waits the timeline semaphore they leave on the image.
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
@@ -39,6 +42,10 @@ unsafe extern "C" {
     fn wayland_display_vk_image_format(memory: *mut gst::ffi::GstMemory) -> u32;
     fn wayland_display_vk_image_usage(memory: *mut gst::ffi::GstMemory) -> u32;
     fn wayland_display_vk_image_flags(memory: *mut gst::ffi::GstMemory) -> u32;
+    fn wayland_display_vk_image_semaphore(
+        memory: *mut gst::ffi::GstMemory,
+        value: *mut u64,
+    ) -> vk::Semaphore;
 }
 
 /// Reject an input image the shader may not legally sample, naming the reason.
@@ -444,9 +451,11 @@ impl VulkanScaler {
             vk::AccessFlags::empty(),
             vk::AccessFlags::SHADER_WRITE,
         ));
+        // From COMPUTE_SHADER, the stage at which the submit waits the input's semaphores:
+        // the layout change of the input must come after that wait.
         self.device.cmd_pipeline_barrier(
             cmd,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::DependencyFlags::empty(),
             &[],
@@ -598,7 +607,17 @@ impl VulkanScaler {
 
         self.device.end_command_buffer(cmd)?;
         let cbs = [cmd];
-        let submit = vk::SubmitInfo::default().command_buffers(&cbs);
+        let (semaphores, values) = pending_writes(input);
+        let stages = vec![vk::PipelineStageFlags::COMPUTE_SHADER; semaphores.len()];
+        let mut timeline =
+            vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&values);
+        let mut submit = vk::SubmitInfo::default().command_buffers(&cbs);
+        if !semaphores.is_empty() {
+            submit = submit
+                .wait_semaphores(&semaphores)
+                .wait_dst_stage_mask(&stages)
+                .push_next(&mut timeline);
+        }
         {
             let _guard = super::vulkan_share::QueueSubmitGuard::new(&self.shared_queue);
             self.device.queue_submit(self.queue, &[submit], fence)?;
@@ -705,6 +724,19 @@ impl VulkanScaler {
         self.src_views.push(SrcViews { y, uv });
         Ok((y, uv, layout, multiplanar, key))
     }
+}
+
+/// The timeline semaphores, and the value of each, that say when the writes to the images of
+/// `input` are done. Its memories must be `GstVulkanImageMemory`.
+unsafe fn pending_writes(input: &gst::BufferRef) -> (Vec<vk::Semaphore>, Vec<u64>) {
+    (0..input.n_memory())
+        .filter_map(|i| {
+            let mem = input.peek_memory(i).as_ptr() as *mut gst::ffi::GstMemory;
+            let mut value = 0;
+            let semaphore = wayland_display_vk_image_semaphore(mem, &mut value);
+            (semaphore != vk::Semaphore::null()).then_some((semaphore, value))
+        })
+        .unzip()
 }
 
 /// The luma size of a `memory:VulkanImage` frame, read off its first image. None when the
