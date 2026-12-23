@@ -22,7 +22,7 @@ pub type GstCudaContext = *mut c_void;
 #[macro_export]
 macro_rules! cuda_call {
     ($expression:expr) => {{
-        let result = unsafe { $expression };
+        let result = $expression;
         if result != CUDA_SUCCESS {
             Err(format!("CUDA error: {}", cuda_result_to_string(result)))
         } else {
@@ -30,6 +30,9 @@ macro_rules! cuda_call {
         }
     }};
 }
+
+#[path = "nv12.rs"]
+pub(super) mod nv12;
 
 type GstCudaStream = *mut c_void;
 pub(crate) type GstBufferPool = *mut c_void;
@@ -44,14 +47,6 @@ struct GstCudaMemory {
 }
 
 impl GstCudaMemory {
-    /// Safely borrow the GstVideoInfo from a GstMemory pointer
-    fn from_gst_memory<'a>(mem: *const gst_ffi::GstMemory) -> Option<&'a Self> {
-        if mem.is_null() {
-            return None;
-        }
-        Some(unsafe { &*(mem as *const GstCudaMemory) })
-    }
-
     /// Get a safe VideoInfo wrapper
     pub fn video_info_safe(&self) -> gst_video::VideoInfo {
         unsafe { gst_video::VideoInfo::from_glib_none(&self.info as *const _) }
@@ -298,6 +293,7 @@ const CU_MEMORYTYPE_UNIFIED: c_uint = 4;
 
 unsafe extern "C" {
     // gstcudaloader
+    pub(crate) fn gst_cuda_nvrtc_load_library() -> glib_ffi::gboolean;
     pub(crate) fn gst_cuda_load_library() -> glib_ffi::gboolean;
 
     // GstCudaContext functions
@@ -455,6 +451,53 @@ pub(crate) fn acquire_or_alloc_buffer(
     }
 }
 
+/// A device pointer must never be treated as a host slice. Tie the map to
+/// the writable GstMemory and release it on every CUDA/validation error.
+struct CudaWriteMap<'a> {
+    memory: &'a mut gst::MemoryRef,
+    map: gst_ffi::GstMapInfo,
+}
+
+impl Drop for CudaWriteMap<'_> {
+    fn drop(&mut self) {
+        unsafe { gst_ffi::gst_memory_unmap(self.memory.as_mut_ptr(), &mut self.map) };
+    }
+}
+
+fn map_output<'a>(
+    buffer: &'a mut gst::Buffer,
+    ctx: &CUDAContext,
+) -> Result<(CudaWriteMap<'a>, gst_video::VideoInfo), Box<dyn std::error::Error>> {
+    if buffer.n_memory() != 1 {
+        return Err("Expected one CUDA allocation".into());
+    }
+    let memory = buffer
+        .get_mut()
+        .ok_or("CUDA buffer is not writable")?
+        .peek_memory_mut(0)?;
+    let raw = memory.as_mut_ptr();
+    if unsafe { gst_is_cuda_memory(raw) } == glib_ffi::GFALSE {
+        return Err("Expected CUDA memory".into());
+    }
+    // gst_is_cuda_memory checked the concrete type before the prefix cast.
+    let cuda = unsafe { &*raw.cast::<GstCudaMemory>() };
+    if cuda.context != ctx.ptr.cast() {
+        return Err("Output buffer belongs to a different CUDA context".into());
+    }
+    let info = cuda.video_info_safe();
+    let mut map = unsafe { std::mem::zeroed() };
+    if unsafe { gst_ffi::gst_memory_map(raw, &mut map, gst_ffi::GST_MAP_WRITE | GST_MAP_CUDA) }
+        == glib_ffi::GFALSE
+    {
+        return Err("Failed to map GStreamer CUDA memory".into());
+    }
+    let mapped = CudaWriteMap { memory, map };
+    if mapped.map.data.is_null() {
+        return Err("CUDA memory has no device address".into());
+    }
+    Ok((mapped, info))
+}
+
 pub(crate) fn copy_to_gst_buffer(
     egl_frame: CUeglFrame,
     gst_buffer: &mut gst::Buffer,
@@ -466,32 +509,8 @@ pub(crate) fn copy_to_gst_buffer(
         .map(|s| unsafe { gst_cuda_stream_get_handle(s.stream) })
         .unwrap_or(unsafe { std::mem::zeroed() });
 
-    // Get memory from the buffer
-    let gst_memory = unsafe { gst_ffi::gst_buffer_peek_memory(gst_buffer.as_mut_ptr(), 0) };
-
-    if gst_memory.is_null() {
-        return Err("Failed to get memory from buffer".into());
-    }
-
-    let video_info = GstCudaMemory::from_gst_memory(gst_memory)
-        .ok_or("Failed to get GstCudaMemory")?
-        .video_info_safe();
-
-    // Map the GStreamer memory
-    let mut map_info: gst_ffi::GstMapInfo = unsafe { std::mem::zeroed() };
-    let map_success = unsafe {
-        gst_ffi::gst_memory_map(
-            gst_memory,
-            &mut map_info,
-            gst_ffi::GST_MAP_WRITE | GST_MAP_CUDA,
-        )
-    };
-
-    if map_success == glib_ffi::GFALSE {
-        return Err("Failed to map GStreamer CUDA memory".into());
-    }
-
-    let dst_device_ptr = map_info.data as CUdeviceptr;
+    let (mapped, video_info) = map_output(gst_buffer, cuda_context)?;
+    let dst_device_ptr = mapped.map.data as CUdeviceptr;
 
     let _cuda_context_guard = CudaContextGuard::new(cuda_context)?;
 
@@ -524,11 +543,9 @@ pub(crate) fn copy_to_gst_buffer(
             * video_info.comp_pstride(plane as u8) as usize;
         copy_params.Height = video_info.comp_height(plane as u8) as usize;
 
-        cuda_call!(CuMemcpy2DAsync(&copy_params, stream_handle))?;
+        cuda_call!(unsafe { CuMemcpy2DAsync(&copy_params, stream_handle) })?;
     }
 
-    // Safe to unmap without synchronization as the copy is async
-    unsafe { gst_ffi::gst_memory_unmap(gst_memory, &mut map_info) };
     Ok(video_info)
 }
 

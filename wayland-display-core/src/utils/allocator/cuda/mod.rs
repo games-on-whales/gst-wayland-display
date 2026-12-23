@@ -155,6 +155,11 @@ impl Drop for EGLImage {
 
 pub const CAPS_FEATURE_MEMORY_CUDA_MEMORY: &str = "memory:CUDAMemory"; // TODO: get it from FFI from gstcudamemory.h (https://github.com/GStreamer/gstreamer/blob/9d6abcc18cc9a60a212966a2daaf4a1af243f5da/subprojects/gst-plugins-bad/gst-libs/gst/cuda/gstcudamemory.h#L113-L121)
 
+/// Only offer the optional CUDA converter when GStreamer can load NVRTC.
+pub fn nvrtc_available() -> bool {
+    unsafe { ffi::gst_cuda_nvrtc_load_library() != glib_ffi::GFALSE }
+}
+
 pub fn init_cuda() -> Result<(), String> {
     static mut INITIALIZED: bool = false;
     if !unsafe { INITIALIZED } {
@@ -503,6 +508,7 @@ impl CUDAContext {
 
 #[derive(Debug)]
 pub struct CUDAImage {
+    converter: Option<ffi::nv12::Converter>,
     #[allow(dead_code)]
     egl_image: EGLImage,
     cuda_graphic_resource: CUgraphicsResource,
@@ -522,9 +528,24 @@ impl CUDAImage {
             )?;
         }
         Ok(CUDAImage {
+            converter: None,
             egl_image,
             cuda_graphic_resource: cuda_resource,
         })
+    }
+
+    pub(super) fn prepare_nv12(
+        &mut self,
+        output: VideoInfoDmaDrm,
+        ctx: &CUDAContext,
+    ) -> Result<(), String> {
+        let _guard = ffi::CudaContextGuard::new(ctx)?;
+        let frame = unsafe {
+            ffi::get_cuda_egl_functions()?.get_mapped_egl_frame(self.cuda_graphic_resource, 0, 0)?
+        };
+        self.converter = Some(ffi::nv12::Converter::new(&frame, ctx, output)?);
+        tracing::info!("CUDA array to NV12 active (no BGRA staging)");
+        Ok(())
     }
 
     pub fn to_gst_buffer(
@@ -534,38 +555,45 @@ impl CUDAImage {
         buffer_pool: Option<&CUDABufferPool>,
     ) -> Result<GstBuffer, Box<dyn std::error::Error>> {
         let _cuda_context_guard = ffi::CudaContextGuard::new(cuda_context)?;
-        let cuda_egl_fn = ffi::get_cuda_egl_functions()?;
+        let output = self
+            .converter
+            .as_ref()
+            .map_or(&dma_video_info, |c| &c.output);
+        let mut buffer =
+            ffi::acquire_or_alloc_buffer(buffer_pool.map(|p| p.pool), cuda_context, output)?;
+        let info = if let Some(converter) = &self.converter {
+            converter.convert(&mut buffer, cuda_context)?
+        } else {
+            let frame = unsafe {
+                ffi::get_cuda_egl_functions()?.get_mapped_egl_frame(
+                    self.cuda_graphic_resource,
+                    0,
+                    0,
+                )?
+            };
+            ffi::copy_to_gst_buffer(frame, &mut buffer, cuda_context)?
+        };
 
-        let egl_frame =
-            unsafe { cuda_egl_fn.get_mapped_egl_frame(self.cuda_graphic_resource, 0, 0)? };
-
-        // Acquire buffer from pool or allocate directly
-        let mut buffer = ffi::acquire_or_alloc_buffer(
-            buffer_pool.as_ref().map(|p| p.pool),
-            cuda_context,
-            &dma_video_info,
-        )?;
-
-        // Copy data to the buffer
-        let video_info = ffi::copy_to_gst_buffer(egl_frame, &mut buffer, cuda_context)?;
-
-        let buffer_ref = buffer.get_mut().unwrap();
-        VideoMeta::add_full(
-            buffer_ref,
-            gst_video::VideoFrameFlags::empty(),
-            video_info.format(),
-            video_info.width(),
-            video_info.height(),
-            video_info.offset(),
-            video_info.stride(),
-        )?;
-
+        // CUDA buffer pools may already have installed the layout metadata.
+        if buffer.meta::<VideoMeta>().is_none() {
+            VideoMeta::add_full(
+                buffer.get_mut().ok_or("CUDA buffer is not writable")?,
+                gst_video::VideoFrameFlags::empty(),
+                info.format(),
+                info.width(),
+                info.height(),
+                info.offset(),
+                info.stride(),
+            )?;
+        }
         Ok(buffer)
     }
 }
 
 impl Drop for CUDAImage {
     fn drop(&mut self) {
+        // The texture references the mapped EGL array.
+        drop(self.converter.take());
         let cuda_egl_fn = ffi::get_cuda_egl_functions().expect("Failed to get CUDA EGL functions");
         unsafe {
             cuda_egl_fn

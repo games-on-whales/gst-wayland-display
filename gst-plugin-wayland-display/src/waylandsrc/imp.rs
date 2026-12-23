@@ -938,16 +938,7 @@ impl ElementImpl for WaylandDisplaySrc {
             dmabuf_caps.merge(vulkan_caps);
 
             #[cfg(feature = "cuda")]
-            {
-                let cuda_caps = gst_video::VideoCapsBuilder::new()
-                    .features([cuda::CAPS_FEATURE_MEMORY_CUDA_MEMORY])
-                    .format_list([VideoFormat::Bgra, VideoFormat::Rgba])
-                    .height_range(..i32::MAX)
-                    .width_range(..i32::MAX)
-                    .framerate_range(Fraction::new(1, 1)..Fraction::new(i32::MAX, 1))
-                    .build();
-                dmabuf_caps.merge(cuda_caps);
-            }
+            dmabuf_caps.merge(cuda_output_caps(true));
 
             let src_pad_template = gst::PadTemplate::new(
                 "src",
@@ -1212,17 +1203,7 @@ impl BaseSrcImpl for WaylandDisplaySrc {
             .build();
 
         #[cfg(feature = "cuda")]
-        {
-            let cuda_caps = gst_video::VideoCapsBuilder::new()
-                .features([cuda::CAPS_FEATURE_MEMORY_CUDA_MEMORY])
-                .format_list([VideoFormat::Bgra, VideoFormat::Rgba])
-                .height_range(..i32::MAX)
-                .width_range(..i32::MAX)
-                .framerate_range(Fraction::new(1, 1)..Fraction::new(i32::MAX, 1))
-                .build();
-
-            caps.merge(cuda_caps);
-        }
+        caps.merge(cuda_output_caps(cuda::nvrtc_available()));
 
         let state = self.state.lock().unwrap();
         let gst_dma_formats: Vec<String> = match state.as_ref() {
@@ -1673,6 +1654,31 @@ impl BaseSrcImpl for WaylandDisplaySrc {
                     settings.cuda_context.clone()
                 };
                 match (is_cuda, cuda_context) {
+                    (true, Some(cuda_context)) if base_video_info.format() == VideoFormat::Nv12 => {
+                        // This describes the linear CUDA output. The compositor picks its
+                        // own AR24 render modifier separately, just like the Vulkan path.
+                        check_420_size(base_video_info.width(), base_video_info.height())?;
+                        if !cuda::nvrtc_available() || !caps.is_subset(&cuda_output_caps(true)) {
+                            return Err(gst::loggable_error!(
+                                CAT,
+                                "CUDA NV12 needs NVRTC and progressive BT.709 with centred chroma"
+                            ));
+                        }
+                        let video_info = VideoInfoDmaDrm::from_video_info(&base_video_info, 0)
+                            .map_err(|e| {
+                                gst::loggable_error!(CAT, "Invalid CUDA NV12 layout: {e}")
+                            })?;
+                        GstVideoInfo::CUDA(CUDAParams {
+                            video_info,
+                            cuda_context,
+                        })
+                    }
+                    (true, None) if base_video_info.format() == VideoFormat::Nv12 => {
+                        return Err(gst::loggable_error!(
+                            CAT,
+                            "CUDA NV12 requires a CUDA context"
+                        ));
+                    }
                     (true, Some(cuda_context)) => {
                         // memory:CUDAMemory will only get us a base format without modifiers,
                         // let's pick the first DRM format that matches the base format
@@ -2207,10 +2213,38 @@ fn set_p010_color(s: &mut gst::StructureRef, hdr: &Option<(String, String)>) {
     }
 }
 
-/// A `/dev/dri/*` render node backs a real `GstVaDisplay`; the `software` (llvmpipe)
-/// target and any other value do not, so VA-display sharing is skipped for them.
-/// The converter's 4:2:0 output (NV12/P010) has one chroma sample per 2x2 block, and Vulkan
-/// only creates 4:2:0 images with even extents.
+/// Keep the default RGB order. Only explicitly compatible NV12 consumers may
+/// select the fixed 8-bit, limited-range BT.709 kernel. Each UV pair represents
+/// the mean of one 2x2 square (centred chroma in both axes).
+#[cfg(feature = "cuda")]
+fn cuda_output_caps(nv12: bool) -> gst::Caps {
+    let builder = || {
+        VideoCapsBuilder::new()
+            .features([cuda::CAPS_FEATURE_MEMORY_CUDA_MEMORY])
+            .framerate_range(Fraction::new(1, 1)..Fraction::new(i32::MAX, 1))
+    };
+    let mut caps = builder()
+        .format_list([VideoFormat::Bgra, VideoFormat::Rgba])
+        .height_range(..i32::MAX)
+        .width_range(..i32::MAX)
+        .build();
+    if nv12 {
+        let even = gst::IntRange::<i32>::with_step(2, i32::MAX - 1, 2);
+        caps.merge(
+            builder()
+                .format(VideoFormat::Nv12)
+                .field("width", even)
+                .field("height", even)
+                .field("colorimetry", "bt709")
+                .field("interlace-mode", "progressive")
+                .field("chroma-site", "jpeg")
+                .build(),
+        );
+    }
+    caps
+}
+
+/// Both converters write one chroma sample per complete 2x2 block.
 fn check_420_size(width: u32, height: u32) -> Result<(), gst::LoggableError> {
     if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(gst::loggable_error!(
@@ -2221,6 +2255,7 @@ fn check_420_size(width: u32, height: u32) -> Result<(), gst::LoggableError> {
     Ok(())
 }
 
+/// VA-display sharing needs a real render node.
 fn render_node_backs_va_display(path: &str) -> bool {
     waylanddisplaycore::utils::va_query::render_node_backs_va_display(path)
 }
@@ -2595,6 +2630,61 @@ mod tests {
                 .ok();
             gst::init().expect("Failed to initialize GStreamer");
         });
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_nv12_requires_nvrtc_and_keeps_rgb_first() {
+        test_init();
+        let caps = super::cuda_output_caps(true);
+        let rgb = super::cuda_output_caps(false);
+        assert!(rgb.is_subset(&caps));
+        let nv12: gst::Caps = "video/x-raw(memory:CUDAMemory),format=NV12"
+            .parse()
+            .unwrap();
+        assert!(!nv12.can_intersect(&rgb));
+        assert!(caps.can_intersect(&nv12));
+        let mut fixed = caps;
+        fixed.fixate();
+        assert_eq!(
+            fixed.structure(0).unwrap().get::<&str>("format").unwrap(),
+            "BGRA"
+        );
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_nv12_only_advertises_the_kernel_contract() {
+        test_init();
+        let caps = super::cuda_output_caps(true);
+        let nv12 = |fields: &str| {
+            format!("video/x-raw(memory:CUDAMemory),format=NV12,framerate=120/1,{fields}")
+                .parse::<gst::Caps>()
+                .unwrap()
+        };
+        let compatible = nv12("width=2404,height=1080");
+        let mut negotiated = caps.intersect(&compatible);
+        negotiated.fixate();
+        assert!(negotiated.is_subset(&caps));
+        let info = gst_video::VideoInfo::from_caps(&negotiated).unwrap();
+        assert_eq!(info.colorimetry().to_string(), "bt709");
+        assert_eq!(info.chroma_site(), gst_video::VideoChromaSite::JPEG);
+        let drm = gst_video::VideoInfoDmaDrm::from_video_info(&info, 0).unwrap();
+        assert_eq!(drm.format(), gst_video::VideoFormat::Nv12);
+        assert_eq!(
+            drm.to_video_info().unwrap().format(),
+            gst_video::VideoFormat::Nv12
+        );
+        for bad in [
+            "width=2403",
+            "height=1079",
+            "colorimetry=bt601",
+            "colorimetry=bt2100-pq",
+            "chroma-site=mpeg2",
+            "interlace-mode=interleaved",
+        ] {
+            assert!(!caps.can_intersect(&nv12(bad)), "{bad}");
+        }
     }
 
     #[test]

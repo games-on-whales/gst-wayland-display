@@ -119,6 +119,24 @@ In order to support this we leverage `gst-cuda-1.0` which adds a single build de
 At runtime, you'll need to have access to `libcuda.so` but only to access and use `CUDAMemory`; you can still use
 `DMABuf` when running this plugin on a platform that doesn't support it.
 
+### Direct NV12 in CUDA memory
+
+For progressive SDR streams, request `NV12` in `memory:CUDAMemory` to convert the compositor's
+AR24 render target directly into the CUDA output buffer. This avoids a separate BGRA staging
+copy. A `tee` after the conversion can share the same NV12 frame with multiple consumers.
+
+```sh
+gst-launch-1.0 waylanddisplaysrc cuda-device-id=0 render-node=/dev/dri/renderD128 \
+  ! 'video/x-raw(memory:CUDAMemory),format=NV12,width=1920,height=1080,framerate=60/1' \
+  ! nvh265enc ! fakesink sync=false
+```
+
+Select the render node for the same NVIDIA GPU as `cuda-device-id`. The converter needs
+GStreamer's CUDA loader to find NVRTC and its builtins at runtime. It accepts even dimensions
+and produces limited-range BT.709 with centred 2×2 chroma sampling (`chroma-site=jpeg`).
+The default CUDA format order still starts with BGRA and RGBA. If NVRTC is unavailable,
+request one of those formats or allow the downstream converter to choose.
+
 ## Vulkan encode
 
 Vulkan encode requires GStreamer 1.28+ with the `patches/` chain applied.
