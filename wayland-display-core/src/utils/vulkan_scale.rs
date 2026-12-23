@@ -1,5 +1,5 @@
-//! GPU scaler for `memory:VulkanImage` NV12/P010 frames — the engine behind the
-//! `vulkanscale` element.
+//! GPU scaler for `memory:VulkanImage` NV12/P010 frames, with NV12 to P010 conversion — the
+//! engine behind the `vulkanscale` element.
 //!
 //! **Why this exists.** GStreamer 1.28 ships no element that can change the size of a
 //! `memory:VulkanImage` frame, and `vulkanh264enc` / `vulkanh265enc` / our vendored
@@ -164,6 +164,24 @@ impl std::fmt::Debug for VulkanScaler {
 const NV12_SCALE_SPV: &[u8] = include_bytes!("shaders/nv12_scale.spv");
 const P010_SCALE_SPV: &[u8] = include_bytes!("shaders/p010_scale.spv");
 
+/// NV12 to P010 level gain. An 8-bit code `c` samples as `c / 255`. The same level in 10 bits
+/// is `4 * c`, which P010 keeps in the top bits of 16, so the word is `(4 * c) << 6 = 256 * c`
+/// and the UNORM value to store `256 * c / 65535`. The ratio is `256 * 255 / 65535`: 16, 128
+/// and 235 land on 64, 512 and 940. Without it white would be 943.
+const NV12_TO_P010_GAIN: f32 = 65280.0 / 65535.0;
+
+/// The pixel format of a source image: one multiplanar image, or the luma plane of a frame
+/// with one image per plane.
+fn src_pix_fmt(format: vk::Format) -> Option<PixFmt> {
+    match format {
+        vk::Format::G8_B8R8_2PLANE_420_UNORM | vk::Format::R8_UNORM => Some(PixFmt::Nv12),
+        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+        | vk::Format::R10X6_UNORM_PACK16
+        | vk::Format::R16_UNORM => Some(PixFmt::P010),
+        _ => None,
+    }
+}
+
 impl VulkanScaler {
     /// Build a scaler that writes `dst_w`x`dst_h` `fmt` frames on the encoder's device.
     ///
@@ -215,7 +233,7 @@ impl VulkanScaler {
         let pcr = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::COMPUTE)
             .offset(0)
-            .size(8)];
+            .size(12)];
         let pipeline_layout = device.create_pipeline_layout(
             &vk::PipelineLayoutCreateInfo::default()
                 .set_layouts(&dsls)
@@ -350,7 +368,7 @@ impl VulkanScaler {
             self.device.destroy_image_view(v.uv, None);
         }
         let src = self.src_for(input)?;
-        let (src_y, src_uv, src_layout, src_multiplanar, src_images) = src;
+        let (src_y, src_uv, src_layout, src_multiplanar, src_images, gain) = src;
 
         let idx = self.next;
         self.next = (self.next + 1) % self.outputs.len();
@@ -473,13 +491,13 @@ impl VulkanScaler {
             &[desc_set],
             &[],
         );
-        let pc: [i32; 2] = [self.dst_w as i32, self.dst_h as i32];
+        let pc: [u32; 3] = [self.dst_w, self.dst_h, gain.to_bits()];
         self.device.cmd_push_constants(
             cmd,
             self.pipeline_layout,
             vk::ShaderStageFlags::COMPUTE,
             0,
-            std::slice::from_raw_parts(pc.as_ptr() as *const u8, 8),
+            std::slice::from_raw_parts(pc.as_ptr() as *const u8, 12),
         );
         let groups_x = (self.dst_w.div_ceil(2)).div_ceil(8);
         let groups_y = (self.dst_h.div_ceil(2)).div_ceil(8);
@@ -645,7 +663,9 @@ impl VulkanScaler {
         Ok(child)
     }
 
-    /// Y/UV sampled views over `input`, created once per distinct source image set.
+    /// Y/UV sampled views over `input` in its own format, and the gain that puts its levels
+    /// on the output's scale. The format is read off the image, like its size: a producer
+    /// switch can change it under the same output.
     #[allow(clippy::type_complexity)]
     unsafe fn src_for(
         &mut self,
@@ -657,6 +677,7 @@ impl VulkanScaler {
             vk::ImageLayout,
             bool,
             [vk::Image; 2],
+            f32,
         ),
         Err,
     > {
@@ -668,6 +689,17 @@ impl VulkanScaler {
         let img0 = super::vulkan_share::recover_vk_image_at(input, 0)
             .ok_or("vulkanscale: input memory 0 is not a GstVulkanImageMemory")?;
         let layout = vk::ImageLayout::from_raw(wayland_display_vk_image_layout(mem0));
+        let format = vk::Format::from_raw(wayland_display_vk_image_format(mem0) as i32);
+        let fmt = src_pix_fmt(format).ok_or_else(|| {
+            format!("vulkanscale: input image format {format:?} is not NV12 or P010")
+        })?;
+        let gain = match (fmt, self.fmt) {
+            (PixFmt::Nv12, PixFmt::P010) => NV12_TO_P010_GAIN,
+            (PixFmt::P010, PixFmt::Nv12) => {
+                return Err("vulkanscale: P010 input cannot be converted to NV12".into());
+            }
+            _ => 1.0,
+        };
         let (img1, multiplanar) = if n == 1 {
             (vk::Image::null(), true)
         } else {
@@ -689,13 +721,13 @@ impl VulkanScaler {
                 plane_view(
                     &self.device,
                     img0,
-                    self.fmt.y_view_format(),
+                    fmt.y_view_format(),
                     vk::ImageAspectFlags::PLANE_0,
                 )?,
                 plane_view(
                     &self.device,
                     img0,
-                    self.fmt.uv_view_format(),
+                    fmt.uv_view_format(),
                     vk::ImageAspectFlags::PLANE_1,
                 )?,
             )
@@ -707,12 +739,7 @@ impl VulkanScaler {
             check_sampleable(mem0, false, "plane 0")?;
             check_sampleable(mem1, false, "plane 1")?;
             (
-                plane_view(
-                    &self.device,
-                    img0,
-                    vk::Format::from_raw(wayland_display_vk_image_format(mem0) as i32),
-                    vk::ImageAspectFlags::COLOR,
-                )?,
+                plane_view(&self.device, img0, format, vk::ImageAspectFlags::COLOR)?,
                 plane_view(
                     &self.device,
                     img1,
@@ -722,7 +749,7 @@ impl VulkanScaler {
             )
         };
         self.src_views.push(SrcViews { y, uv });
-        Ok((y, uv, layout, multiplanar, key))
+        Ok((y, uv, layout, multiplanar, key, gain))
     }
 }
 
