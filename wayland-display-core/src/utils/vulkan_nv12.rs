@@ -1999,8 +1999,12 @@ impl VulkanNv12 {
         }
     }
 
-    /// Import `fd` as memory for `img`. Vulkan owns the fd only once the allocation
+    /// Import `fd` as memory dedicated to `img`. Vulkan owns the fd only once the allocation
     /// succeeds; on failure it is closed when `fd` drops.
+    ///
+    /// NVIDIA reports these images as `DEDICATED_ONLY`. It accepts an import that is not
+    /// dedicated, but some of those, all seen at 2 MiB aligned addresses, fail to map in the
+    /// kernel: no error is returned, and the image reads zeros for as long as it lives.
     unsafe fn import_memory(
         &self,
         img: vk::Image,
@@ -2021,11 +2025,13 @@ impl VulkanNv12 {
         let mut import_info = vk::ImportMemoryFdInfoKHR::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
             .fd(fd.as_raw_fd());
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(img);
         let mem = self.device.allocate_memory(
             &vk::MemoryAllocateInfo::default()
                 .allocation_size(mr.size)
                 .memory_type_index(mt)
-                .push_next(&mut import_info),
+                .push_next(&mut import_info)
+                .push_next(&mut dedicated),
             None,
         )?;
         // A successful import transfers ownership of the fd to the driver.
@@ -3030,20 +3036,25 @@ mod conversion_tests {
         ((c1 + c2 * lm) / (1.0 + c3 * lm)).powf(m2)
     }
 
-    /// A LINEAR fp16 RGBA dmabuf on `node` filled with `rgb` (alpha 1), drawn by GLES on the
+    /// An fp16 RGBA dmabuf on `node` filled with `rgb` (alpha 1), drawn by GLES on the
     /// same GPU as the compositor draws its frames. Filling it with the CPU instead lets the
     /// GPU sample a stale cache sector of whatever the memory held before (one in a few
     /// hundred conversions on NVIDIA), which the compositor's GPU-drawn frames never hit.
-    fn solid_fp16(node: DrmNode, rgb: [f32; 3]) -> Option<Dmabuf> {
+    fn solid_fp16(
+        node: DrmNode,
+        (w, h): (u32, u32),
+        modifiers: &[Modifier],
+        rgb: [f32; 3],
+    ) -> Option<Dmabuf> {
         use smithay::backend::renderer::{Bind, Frame, Renderer};
         use smithay::utils::{Physical, Rectangle, Size, Transform};
         let gbm = crate::utils::allocator::new_gbm_device(node)?;
         let mut alloc = DmabufAllocator(GbmAllocator::new(gbm, GbmBufferFlags::RENDERING));
         let dmabuf = alloc
-            .create_buffer(W, H, DrmFourcc::Abgr16161616f, &[Modifier::Linear])
+            .create_buffer(w, h, DrmFourcc::Abgr16161616f, modifiers)
             .ok()?;
         let mut renderer = crate::utils::renderer::setup_renderer(Some(node));
-        let size: Size<i32, Physical> = (W as i32, H as i32).into();
+        let size: Size<i32, Physical> = (w as i32, h as i32).into();
         let mut bound = dmabuf.clone();
         let mut target = renderer.bind(&mut bound).ok()?;
         let mut frame = renderer.render(&mut target, size, Transform::Normal).ok()?;
@@ -3058,6 +3069,28 @@ mod conversion_tests {
         Some(dmabuf)
     }
 
+    fn fp16_converter(node: DrmNode, fmt: PixFmt, (w, h): (u32, u32)) -> Option<VulkanNv12> {
+        let drm_format = match fmt {
+            PixFmt::Nv12 => "NV12",
+            PixFmt::P010 => "P010",
+        };
+        let caps = gst_video::VideoCapsBuilder::new()
+            .features([gstreamer_allocators::CAPS_FEATURE_MEMORY_DMABUF])
+            .format(gst_video::VideoFormat::DmaDrm)
+            .field("drm-format", drm_format)
+            .width(w as i32)
+            .height(h as i32)
+            .framerate(gst::Fraction::new(30, 1))
+            .build();
+        let info = VideoInfoDmaDrm::from_caps(&caps).ok()?;
+        let options = ConversionOptions {
+            hdr_cm: true,
+            ..Default::default()
+        };
+        let va_share = crate::utils::va_share::VaShare::default();
+        VulkanNv12::new(node, info, fmt, false, true, &va_share, options)
+    }
+
     /// Convert a solid `rgb` frame with `color` and return every (Y, Cb, Cr) sample code
     /// (P010: the 10-bit code, after checking the low 6 bits are zero).
     type SolidPlanes = (Vec<u16>, Vec<(u16, u16)>);
@@ -3067,26 +3100,8 @@ mod conversion_tests {
         rgb: [f32; 3],
         color: FrameColor,
     ) -> Option<SolidPlanes> {
-        let src = solid_fp16(node, rgb)?;
-        let drm_format = match fmt {
-            PixFmt::Nv12 => "NV12",
-            PixFmt::P010 => "P010",
-        };
-        let caps = gst_video::VideoCapsBuilder::new()
-            .features([gstreamer_allocators::CAPS_FEATURE_MEMORY_DMABUF])
-            .format(gst_video::VideoFormat::DmaDrm)
-            .field("drm-format", drm_format)
-            .width(W as i32)
-            .height(H as i32)
-            .framerate(gst::Fraction::new(30, 1))
-            .build();
-        let info = VideoInfoDmaDrm::from_caps(&caps).ok()?;
-        let options = ConversionOptions {
-            hdr_cm: true,
-            ..Default::default()
-        };
-        let va_share = crate::utils::va_share::VaShare::default();
-        let mut conv = VulkanNv12::new(node, info, fmt, false, true, &va_share, options)?;
+        let src = solid_fp16(node, (W, H), &[Modifier::Linear], rgb)?;
+        let mut conv = fp16_converter(node, fmt, (W, H))?;
         conv.convert(&src, color).expect("convert");
         let buffer = conv.to_gst_buffer().expect("output buffer");
         let mem = buffer.peek_memory(0);
@@ -3214,6 +3229,72 @@ mod conversion_tests {
         // A converter alive at the same time gets a device of its own.
         let third = open();
         assert_ne!(third.device.handle(), device);
+    }
+
+    /// A converter keeps its import of the render target, so a bad import is a black stream.
+    /// Each import held here puts the next one at another address; at this size every 16th
+    /// read zeros on NVIDIA when the import was not dedicated.
+    #[test]
+    #[ignore = "needs a GPU render node in NV12_TEST_NODE; run via ci/harness.sh gpu"]
+    fn a_render_target_is_imported_at_any_address() {
+        use crate::utils::device::PCIVendor;
+        use crate::utils::device::gpu::GPUDevice;
+        use smithay::backend::renderer::Bind;
+        let _pool = POOL.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(node) = node() else {
+            skip!("NV12_TEST_NODE unset");
+        };
+        // The compositor's choice: the first of NVIDIA's own modifiers, LINEAR elsewhere.
+        let nvidia = GPUDevice::try_from(node).is_ok_and(|d| *d.pci_vendor() == PCIVendor::NVIDIA);
+        let modifiers: Vec<Modifier> = if nvidia {
+            let renderer = crate::utils::renderer::setup_renderer(Some(node));
+            Bind::<Dmabuf>::supported_formats(&renderer)
+                .unwrap_or_default()
+                .iter()
+                .filter(|f| f.code == DrmFourcc::Abgr16161616f)
+                .map(|f| f.modifier)
+                .filter(|m| ![Modifier::Invalid, Modifier::Linear].contains(m))
+                .collect()
+        } else {
+            vec![Modifier::Linear]
+        };
+        let size = (1920, 1080);
+        let Some(src) = modifiers
+            .iter()
+            .find_map(|m| solid_fp16(node, size, &[*m], [1.0; 3]))
+        else {
+            skip!("fp16 render target unavailable on this GPU");
+        };
+        let mut conv = fp16_converter(node, PixFmt::Nv12, size).expect("converter");
+        let mut held = Vec::new();
+        let mut bad = Vec::new();
+        for i in 0..32 {
+            held.extend(conv.shared_import.take());
+            for slot in &mut conv.outputs {
+                // With a shared import the slots only borrow it.
+                held.extend(slot.import.take().filter(|_| !conv.share_import));
+            }
+            conv.convert(&src, FrameColor::default()).expect("convert");
+            unsafe { conv.device.device_wait_idle() }.expect("idle");
+            let planes = conv.read_output().expect("GPU readback");
+            if planes[..(size.0 * size.1) as usize]
+                .iter()
+                .any(|&y| y != 235)
+            {
+                bad.push(i);
+            }
+        }
+        for (_, (img, mem, view)) in held {
+            unsafe {
+                conv.device.destroy_image_view(view, None);
+                conv.device.destroy_image(img, None);
+                conv.device.free_memory(mem, None);
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "imports {bad:?} of 32 lost the white picture"
+        );
     }
 
     #[test]
