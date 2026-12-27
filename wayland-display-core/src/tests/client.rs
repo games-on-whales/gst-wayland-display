@@ -353,6 +353,13 @@ impl WaylandClient {
         window.ack_last_and_commit();
     }
 
+    /// Unmap window `idx`: attach a NULL buffer and commit.
+    pub fn unmap_window(&self, idx: usize) {
+        let window = &self.state.windows[idx];
+        window.surface.attach(None, 0, 0);
+        window.commit();
+    }
+
     /// The most recent toplevel `configure` received on the first window.
     pub fn last_configure(&self) -> Option<&Configure> {
         self.state

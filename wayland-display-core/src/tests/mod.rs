@@ -10,6 +10,7 @@ mod test_hdr_surface_tree;
 mod test_input_devices;
 mod test_keymap_fd;
 mod test_pointer;
+mod test_remap;
 mod test_render_device;
 mod test_resolution;
 mod test_tablet;

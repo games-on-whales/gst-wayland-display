@@ -123,6 +123,22 @@ impl State {
         });
         toplevel.send_pending_configure();
     }
+
+    /// Take a toplevel that unmapped itself (committed a NULL buffer) out of the space.
+    ///
+    /// Smithay has already reset its role state, and xdg-shell has the client start over:
+    /// a bufferless commit, a configure, then a buffer. Going back to `pending_windows`
+    /// gives it the same treatment as a new toplevel, so it is configured and mapped again.
+    fn unmap_toplevel(&mut self, window: smithay::desktop::Window) {
+        self.space.unmap_elem(&window);
+
+        let keyboard = self.seat.get_keyboard().unwrap();
+        if keyboard.current_focus() == Some(FocusTarget::from(window.clone())) {
+            let next = self.space.elements().last().cloned().map(FocusTarget::from);
+            keyboard.set_focus(self, next, SERIAL_COUNTER.next_serial());
+        }
+        self.pending_windows.push(window);
+    }
 }
 
 impl BufferHandler for State {
@@ -210,12 +226,21 @@ impl CompositorHandler for State {
             log_client_buffer_fourcc(surface);
         }
 
-        if let Some(window) = self
+        let mapped = self
             .space
             .elements()
             .find(|w| w.wl_surface().map(|s| &*s == surface).unwrap_or(false))
-        {
+            .cloned();
+        if let Some(window) = mapped {
             window.on_commit();
+            if window
+                .toplevel()
+                .is_some_and(|toplevel| !toplevel.is_initial_configure_sent())
+            {
+                self.unmap_toplevel(window);
+                self.popups.commit(surface);
+                return;
+            }
         }
         self.popups.commit(surface);
 
